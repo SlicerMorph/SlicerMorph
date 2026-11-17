@@ -10,7 +10,6 @@ import subprocess, shutil, socket, platform, time, os
 import re
 import csv
 import glob
-import fnmatch
 import json
 
 import Support.vtk_lib as vtk_lib
@@ -3886,36 +3885,60 @@ class GPALogic(ScriptedLoadableModuleLogic):
     annotationLogic = slicer.modules.annotations.logic()
     annotationLogic.CreateSnapShot(name, description, type, 1, imageData)
 
-  def semiLandmarkIndicesForFile(self, filePath, extension):
+  def readLandmarkFile(self, filePath):
+    """Read one landmark file (.mrk.json or .fcsv) with Slicer's markups storage
+    node (the reader slicer.util.loadMarkups uses, without creating a display node).
+
+    Slicer applies the file's coordinate system (LPS or RAS), so positions are
+    always returned in Slicer's RAS frame, the same frame as models loaded with
+    slicer.util.loadModel. Returns (positions, defined, descriptions):
+      positions    -- (p, 3) array of control-point positions
+      defined      -- (p,) bool array, False where a point has no position
+      descriptions -- list of the p control-point description strings
+    The temporary markups node is removed from the scene before returning.
+    Results are cached per file (path, modification time), because the module
+    reads every file twice: once to classify Fixed/Semi, once to load.
+    """
+    key = (os.path.abspath(filePath), os.path.getmtime(filePath))
+    cache = self.__dict__.setdefault('_landmarkFileCache', {})
+    if key in cache:
+      return cache[key]
+    if filePath.lower().endswith('.json'):
+      storageNode = slicer.vtkMRMLMarkupsJsonStorageNode()
+    else:
+      storageNode = slicer.vtkMRMLMarkupsFiducialStorageNode()
+    storageNode.SetFileName(filePath)
+    node = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsFiducialNode')
+    try:
+      if not storageNode.ReadData(node):
+        raise OSError(f"Slicer could not read landmark file {filePath}")
+      n = node.GetNumberOfControlPoints()
+      positions = slicer.util.arrayFromMarkupsControlPoints(node) if n else np.zeros((0, 3))
+      defined = np.array([node.GetNthControlPointPositionStatus(i) == node.PositionDefined
+                          for i in range(n)], dtype=bool)
+      descriptions = [node.GetNthControlPointDescription(i) for i in range(n)]
+    finally:
+      slicer.mrmlScene.RemoveNode(node)
+    cache[key] = (np.array(positions, dtype=float), defined, descriptions)
+    return cache[key]
+
+  def semiLandmarkIndicesForFile(self, filePath, extension=None):
     """Return the set of 0-based landmark indices designated 'Semi' in one
     subject file. The description field is optional: a missing description
-    field/column is treated as all-Fixed and never raises."""
-    descriptions = []
-    if 'json' in extension:
-      import pandas
-      table = pandas.DataFrame.from_dict(pandas.read_json(filePath)['markups'][0]['controlPoints'])
-      if 'description' not in table.columns:
-        return set()
-      descriptions = list(table['description'])
-    else:
-      with open(filePath) as datafile:
-        for row in datafile:
-          if fnmatch.fnmatch(row[0], "#*"):
-            continue
-          cols = row.strip().split(',')
-          descriptions.append(cols[12] if len(cols) > 12 else "")
-    return {i for i, d in enumerate(descriptions) if isinstance(d, str) and d == 'Semi'}
+    is treated as Fixed and never raises. extension is unused (kept for callers)."""
+    _positions, _defined, descriptions = self.readLandmarkFile(filePath)
+    return {i for i, d in enumerate(descriptions) if d == 'Semi'}
 
-  def classifyLandmarkTypes(self, filePathList, extension):
-    """Scan the Fixed/Semi designation (markups 'description' field, or fcsv
-    column 13) across ALL subject files and classify the dataset:
+  def classifyLandmarkTypes(self, filePathList, extension=None):
+    """Scan the Fixed/Semi designation (control-point description field)
+    across ALL subject files and classify the dataset:
       'none'         -- no subject designates any landmark 'Semi' (all Fixed)
       'consistent'   -- every subject designates the SAME set of indices 'Semi'
       'inconsistent' -- subjects disagree on which indices are 'Semi'
     Returns (state, semiIndices) where semiIndices is the shared, sorted list of
     0-based Semi indices when 'consistent', and [] otherwise. Missing tagging is
     treated as Fixed, so this never raises when the description field is absent."""
-    perSubjectSemi = [self.semiLandmarkIndicesForFile(f, extension) for f in filePathList]
+    perSubjectSemi = [self.semiLandmarkIndicesForFile(f) for f in filePathList]
     if all(len(s) == 0 for s in perSubjectSemi):
       return 'none', []
     first = perSubjectSemi[0]
@@ -3923,124 +3946,67 @@ class GPALogic(ScriptedLoadableModuleLogic):
       return 'consistent', sorted(first)
     return 'inconsistent', []
 
-  def loadLandmarks(self, filePathList, lmToRemove, extension, semiIndices=None):
-    # initial data array
+  def loadLandmarks(self, filePathList, lmToRemove, extension=None, semiIndices=None):
+    """Load all subjects' landmarks into a (p, 3, n) array in Slicer's RAS frame.
+    Every file is read with Slicer's markups reader (readLandmarkFile).
+    Returns (landmarks, landmarkTypeArray, includedSemiIndices), or None after
+    showing an error dialog. extension is unused (kept for callers)."""
     lmToRemove = [x - 1 for x in lmToRemove]
     if semiIndices is None:
       # No pre-resolved designation supplied (e.g. a programmatic/test caller):
       # classify across all subjects, defaulting to all-Fixed when tagging is
       # absent or inconsistent. The widget resolves ambiguity via a dialog and
       # passes an explicit list.
-      _state, semiIndices = self.classifyLandmarkTypes(filePathList, extension)
-    if 'json' in extension:
-      import pandas
-      tempTable = pandas.DataFrame.from_dict(pandas.read_json(filePathList[0])['markups'][0]['controlPoints'])
-      landmarkNumber = len(tempTable)
-      rawSemiIndices = [i for i in semiIndices if i < landmarkNumber]
-      landmarkTypeArray = [str(i + 1) for i in rawSemiIndices if i not in lmToRemove]
-      errorString = ""
-      subjectErrorArray = []
-      landmarkErrorArray = []
-      included_indices = [j for j in range(landmarkNumber) if j not in lmToRemove]
-      includedSemiIndices = [included_indices.index(i) for i in rawSemiIndices if i not in lmToRemove]
-      landmarks=np.zeros(shape=(len(included_indices),3,len(filePathList)))
-      for i in range(len(filePathList)):
-        try:
-          tmp1=pandas.DataFrame.from_dict(pandas.read_json(filePathList[i])['markups'][0]['controlPoints'])
-        except:
-          slicer.util.messageBox(f"Error: Load file {filePathList[i]} failed:.")
-          logging.debug(f"Error: Load file {filePathList[i]} failed:.")
-          self.ui.GPALogTextbox.insertPlainText(f"Error: Load file {filePathList[i]} failed:\n")
-        if len(tmp1) == landmarkNumber:
-          lmArray = tmp1['position'].to_numpy()
-          landmarkIndex = 0
-          for j in range(landmarkNumber):
-            if j not in lmToRemove:
-              if tmp1['positionStatus'][j] == 'defined':
-                landmarks[landmarkIndex,:,i]=lmArray[j]
-                landmarkIndex += 1
-              else:
-                subjectFileName = os.path.basename(filePathList[i])
-                message = f"{subjectFileName}: Landmark {str(j+1)} \n"
-                errorString += message
-                if subjectFileName not in subjectErrorArray:
-                  subjectErrorArray.append(subjectFileName)
-                if j not in landmarkErrorArray:
-                  landmarkErrorArray.append(j)
-        else:
-          warning = f"Error: Load file {filePathList[i]} failed. There are {len(tmp1)} landmarks instead of the expected {landmarkNumber}."
-          slicer.util.messageBox(warning)
-          return
-      if (errorString != "") and not all(x in lmToRemove for x in landmarkErrorArray):
-        landmarkErrorArrayString = ', '.join(map(str, [x+1 for x in landmarkErrorArray]))
-        subjectErrorArrayString = ', '.join(subjectErrorArray)
-        warning = "Error: The following undefined landmarks were found: \n" + errorString +\
-                  "To resolve,  exclude the affected landmarks from all subjects using the 'Exclude landmarks' field: " +\
-                  landmarkErrorArrayString +"\n" +\
-                  "Alternatively,  remove the affected subjects from the landmark file selector: " + \
-                  subjectErrorArrayString
+      _state, semiIndices = self.classifyLandmarkTypes(filePathList)
+    try:
+      firstPositions, _defined, _descriptions = self.readLandmarkFile(filePathList[0])
+    except Exception as error:
+      slicer.util.messageBox(f"Error: Load file {filePathList[0]} failed: {error}")
+      return
+    landmarkNumber = len(firstPositions)
+    included_indices = [j for j in range(landmarkNumber) if j not in lmToRemove]
+    rawSemiIndices = [i for i in semiIndices if i < landmarkNumber]
+    landmarkTypeArray = [str(i + 1) for i in rawSemiIndices if i not in lmToRemove]
+    includedSemiIndices = [included_indices.index(i) for i in rawSemiIndices if i not in lmToRemove]
+    landmarks = np.zeros(shape=(len(included_indices), 3, len(filePathList)))
+    errorString = ""
+    subjectErrorArray = []
+    landmarkErrorArray = []
+    for i, filePath in enumerate(filePathList):
+      try:
+        positions, defined, _descriptions = self.readLandmarkFile(filePath)
+      except Exception as error:
+        logging.debug(f"Error: Load file {filePath} failed: {error}")
+        slicer.util.messageBox(f"Error: Load file {filePath} failed: {error}")
+        return
+      if len(positions) != landmarkNumber:
+        warning = f"Error: Load file {filePath} failed. There are {len(positions)} landmarks instead of the expected {landmarkNumber}."
         slicer.util.messageBox(warning)
         return
-    else:
-      landmarks, _ = self.initDataArray(filePathList)
-      landmarkNumber = landmarks.shape[0]
-      for i in range(len(filePathList)):
-        tmp1=self.importLandMarks(filePathList[i])
-        if len(tmp1) == landmarkNumber:
-          landmarks[:,:,i] = tmp1
-        else:
-          warning = f"Error: Load file {filePathList[i]} failed. There are {len(tmp1)} landmarks instead of the expected {landmarkNumber}."
-          slicer.util.messageBox(warning)
-          return
-      included_indices = [j for j in range(landmarkNumber) if j not in lmToRemove]
-      rawSemiIndices = [i for i in semiIndices if i < landmarkNumber]
-      landmarkTypeArray = [str(i + 1) for i in rawSemiIndices if i not in lmToRemove]
-      includedSemiIndices = [included_indices.index(i) for i in rawSemiIndices if i not in lmToRemove]
-      landmarks = np.delete(landmarks, lmToRemove, axis=0)
+      for j in range(landmarkNumber):
+        if j in lmToRemove:
+          continue
+        if not defined[j]:
+          subjectFileName = os.path.basename(filePath)
+          errorString += f"{subjectFileName}: Landmark {j + 1} \n"
+          if subjectFileName not in subjectErrorArray:
+            subjectErrorArray.append(subjectFileName)
+          if j not in landmarkErrorArray:
+            landmarkErrorArray.append(j)
+      landmarks[:, :, i] = positions[included_indices, :]
+      if i % 25 == 0:
+        slicer.app.processEvents()
+    if errorString != "":
+      landmarkErrorArrayString = ', '.join(map(str, [x + 1 for x in landmarkErrorArray]))
+      subjectErrorArrayString = ', '.join(subjectErrorArray)
+      warning = "Error: The following undefined landmarks were found: \n" + errorString +\
+                "To resolve,  exclude the affected landmarks from all subjects using the 'Exclude landmarks' field: " +\
+                landmarkErrorArrayString + "\n" +\
+                "Alternatively,  remove the affected subjects from the landmark file selector: " + \
+                subjectErrorArrayString
+      slicer.util.messageBox(warning)
+      return
     return landmarks, landmarkTypeArray, includedSemiIndices
-
-  def importLandMarks(self, filePath):
-    """Imports the landmarks from file. Does not import sample if a  landmark is -1000
-    Adjusts the resolution is log(nhrd) file is found returns kXd array of landmark data. k=# of landmarks d=dimension
-    """
-    # import data file
-    datafile=open(filePath)
-    data=[]
-    for row in datafile:
-      if not fnmatch.fnmatch(row[0],"#*"):
-        data.append(row.strip().split(','))
-    # Make Landmark array
-    dataArray=np.zeros(shape=(len(data),3))
-    j=0
-    sorter=[]
-    for i in data:
-      tmp=np.array(i)[1:4]
-      dataArray[j,0:3]=tmp
-
-      x=np.array(i).shape
-      j=j+1
-    slicer.app.processEvents()
-    return dataArray
-
-  def initDataArray(self, files):
-    """
-    returns an np array for the storage of the landmarks and an array of landmark types (Fixed, Semi)
-    """
-    dim=3
-    subjectNumber = len(files)
-    # import data file
-    datafile=open(files[0])
-    landmarkType = []
-    rowNumber=0
-    for row in datafile:
-      if not fnmatch.fnmatch(row[0],"#*"):
-        rowNumber+=1
-        tmp=(row.strip().split(','))
-        if len(tmp) > 12 and tmp[12] == 'Semi':
-          landmarkType.append(str(rowNumber))
-    i = rowNumber
-    landmarks=np.zeros(shape=(rowNumber,dim,subjectNumber))
-    return landmarks, landmarkType
 
   def dist(self, a):
     """
