@@ -508,40 +508,41 @@ def _surfPCsFor(y, surf, tangentSource, projector, Xphys, R):
     return p1, p2
 
 
-def _gm_getU_s_with(y, surf, BEp, m, k, surfPCs):
-    """_gm_getU_s for surface sliders with a supplied tangent basis."""
-    U = np.zeros((m * k, 2 * m))
-    if BEp is None:
-        BEp = np.arange(m)
-    p1, p2 = surfPCs
-    p1b = p1[BEp, :]
-    p2b = p2[BEp, :]
-    for ax in range(k):
-        U[ax * m:(ax + 1) * m, 0:m] = np.diag(p1b[:, ax])
-        U[ax * m:(ax + 1) * m, m:2 * m] = np.diag(p2b[:, ax])
-    keep = np.where(np.sum(U * U, axis=0) != 0)[0]
-    return U[:, keep]
+def _slideOnce(y, ref, L, surf, surfPCs, useProcD):
+    """One sliding step of configuration y toward ref.
 
-
-def _slideOnce(y, ref, Lk, surf, surfPCs, useProcD):
-    """One sliding step of configuration y toward ref (geomorph BE.slide /
-    procD.slide arithmetic, all points as sliders, tangent basis supplied)."""
+    Same solution as geomorph's BE.slide / procD.slide with surface sliders,
+    computed without forming the (pk x 2m) direction matrix U: each column of
+    U has one point's tangent vector and zeros elsewhere, so
+      U' Lk U  = [[(T1 T1')*L_SS, (T1 T2')*L_SS], [(T2 T1')*L_SS, (T2 T2')*L_SS]]
+      U' Lk y  = rows of (L y)_S dotted with T1 and T2
+    (L = bending-energy matrix, S = surface sliders, * = elementwise).
+    """
     y = np.asarray(y, dtype=float)
     yc = y - ref
-    p, k = yc.shape
-    U = _gm_getU_s_with(y, surf, None, p, k, surfPCs)
-    yvec = yc.reshape(-1, order='F')
+    p1, p2 = surfPCs
+    T1 = p1[surf]
+    T2 = p2[surf]
     if useProcD:
-        res = (U @ (U.T @ yvec)).reshape(p, k, order='F')
-        return y - res
-    tULk = U.T @ Lk
-    mid = tULk @ U
+        a1 = np.sum(yc[surf] * T1, axis=1)
+        a2 = np.sum(yc[surf] * T2, axis=1)
+        out = y.copy()
+        out[surf] -= a1[:, None] * T1 + a2[:, None] * T2
+        return out
+    LSS = L[np.ix_(surf, surf)]
+    Ly = (L @ yc)[surf]
+    mid = np.block([[(T1 @ T1.T) * LSS, (T1 @ T2.T) * LSS],
+                    [(T2 @ T1.T) * LSS, (T2 @ T2.T) * LSS]])
     mid = 0.5 * (mid + mid.T)
+    b = np.concatenate([np.sum(Ly * T1, axis=1), np.sum(Ly * T2, axis=1)])
     try:
-        coef = np.linalg.solve(mid, tULk @ yvec)
+        coef = np.linalg.solve(mid, b)
     except np.linalg.LinAlgError:
-        coef = np.linalg.pinv(mid) @ (tULk @ yvec)
-    return y - (U @ coef).reshape(p, k, order='F')
+        coef = np.linalg.pinv(mid) @ b
+    m = len(surf)
+    out = y.copy()
+    out[surf] -= coef[:m, None] * T1 + coef[m:, None] * T2
+    return out
 
 
 def checkSurfaceFrame(allLandmarkSets, surfaceIndices, surfaces, tolerance=0.05):
@@ -645,12 +646,12 @@ def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE
     Q = ss0
     while Q > tol:
         it += 1
-        Lk = None if useProcD else np.kron(np.eye(k), _gm_Ltemplate(ref))
+        L = None if useProcD else _gm_Ltemplate(ref)
         slid = []
         for j in range(n):
             pr = projector(j)
             surfPCs = _surfPCsFor(Y[j], surf, tangentSource, pr, toPhys(Y[j], j), R[j])
-            ys = _slideOnce(Y[j], ref, Lk, surf, surfPCs, useProcD)
+            ys = _slideOnce(Y[j], ref, L, surf, surfPCs, useProcD)
             if projectToSurface:
                 xs = toPhys(ys, j)
                 xs[surf], _ = pr.closest(xs[surf])
