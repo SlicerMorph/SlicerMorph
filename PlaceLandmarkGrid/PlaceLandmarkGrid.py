@@ -958,6 +958,14 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
           projected.append(list(closestPoint))
         return np.array(projected)
 
+    def resamplePolyline(self, polyline, count):
+        """
+        count points at equal steps of length along a polyline, including both of its ends.
+        """
+        arcLength = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(polyline, axis=0), axis=1))])
+        positions = arcLength[-1] * np.arange(count) / (count - 1)
+        return np.column_stack([np.interp(positions, arcLength, polyline[:, dim]) for dim in range(3)])
+
     def edgePoints(self, curveNode, count, startPoint, endPoint, modelNode):
         """
         Points at equal steps along an edge of a patch, from startPoint to endPoint (the two corners).
@@ -981,26 +989,28 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
           points = points[::-1]
           midIndex = len(points) - 1 - midIndex
           startPoint, endPoint = endPoint, startPoint
-        half = (count - 1) // 2
-        samples = []
-        for segment, fromPoint, toPoint, includeEnd in ((points[1:midIndex], startPoint, midPoint, False), (points[midIndex + 1:-1], midPoint, endPoint, True)):
+        pieces = []
+        for segment, fromPoint, toPoint in ((points[1:midIndex], startPoint, midPoint), (points[midIndex + 1:-1], midPoint, endPoint)):
           chord = toPoint - fromPoint
           chordLength2 = float(np.dot(chord, chord))
           kept = [fromPoint]
           lastPosition = 0.0
-          for point in segment:
+          # if the midpoint sits on a corner the half has no length and is left as that single step
+          for point in (segment if chordLength2 > 0.0 else []):
             position = float(np.dot(point - fromPoint, chord)) / chordLength2
             offset = np.linalg.norm((point - fromPoint) - position * chord)
             if lastPosition < position < 1.0 and offset < 0.25 * math.sqrt(chordLength2):
               kept.append(point)
               lastPosition = position
           kept.append(toPoint)
-          kept = np.array(kept)
-          arcLength = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(kept, axis=0), axis=1))])
-          for k in range(half + (1 if includeEnd else 0)):
-            position = arcLength[-1] * k / half
-            samples.append([np.interp(position, arcLength, kept[:, dim]) for dim in range(3)])
-        samples = np.array(samples)
+          pieces.append(np.array(kept))
+        if count % 2 == 1:
+          # odd resolution: the midpoint is the middle grid point, each half gets the same number of steps
+          half = (count - 1) // 2
+          samples = np.concatenate([self.resamplePolyline(pieces[0], half + 1)[:-1], self.resamplePolyline(pieces[1], half + 1)])
+        else:
+          # even resolution: no grid point falls on the midpoint, so the whole edge is sampled at equal steps
+          samples = self.resamplePolyline(np.concatenate([pieces[0], pieces[1][1:]]), count)
         samples[1:-1] = self.closestSurfacePoints(modelNode, samples[1:-1])
         if reverse:
           samples = samples[::-1]
@@ -1015,7 +1025,9 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
         for cornerNode in (patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2):
           gridNode.AddControlPoint(cornerNode.GetNthControlPointPosition(0))
         gridPointNumber = gridResolution*gridResolution
-        # grid index of corner 0..3, and the index step along the edge that starts at that corner
+        # grid index of corner 0..3, and the index step along the edge that starts at that corner.
+        # The corners go around the patch (0 -> 1 -> 2 -> 3 -> 0) while the grid is stored row by row, so corner 2
+        # is the last grid point and corner 3 the first point of the last row.
         edgeStarts = [0, gridResolution-1, gridPointNumber-1, gridPointNumber-gridResolution]
         edgeSteps = [1, gridResolution, -1, -gridResolution]
         edgeCurves = [patch.gridLine0, patch.gridLine1, patch.gridLine2, patch.gridLine3]
