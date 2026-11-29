@@ -559,6 +559,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.logic.placeGrid(gridResolution, self.patch)
       self.logic.relaxGrid(self.patch.gridNode, self.patch.constraintNode, gridResolution, self.relaxationSlider.value, int(self.iterationsSlider.value))
       self.logic.projectPatch(self.patch.constraintNode, self.patch.gridNode, self.patch.gridModel, self.projectionDistanceSlider.value, flipNormalsFlag)
+      self.logic.pinBoundary(self.patch)
 
     def onSampleGrid(self):
       if self.outlineCurve.GetNumberOfControlPoints() != 4:
@@ -571,6 +572,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.logic.placeGrid(gridResolution, self.patch)
       self.logic.relaxGrid(self.patch.gridNode, self.patch.constraintNode, gridResolution, self.relaxationSlider.value, int(self.iterationsSlider.value))
       self.logic.projectPatch(self.patch.constraintNode, self.patch.gridNode, self.patch.gridModel, self.projectionDistanceSlider.value, flipNormalsFlag)
+      self.logic.pinBoundary(self.patch)
 
       # curve event handling
       observerTagGridCorner0 = self.patch.cornerPoint0.AddObserver(slicer.vtkMRMLMarkupsCurveNode.PointEndInteractionEvent, self.refreshGrid)
@@ -594,6 +596,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.patch.gridNode.SetOutputSurfaceModelNodeID(self.patch.gridModel.GetID())
       self.logic.relaxGrid(self.patch.gridNode, self.patch.constraintNode, gridResolution, self.relaxationSlider.value, int(self.iterationsSlider.value))
       self.logic.projectPatch(self.patch.constraintNode, self.patch.gridNode, self.patch.gridModel, self.projectionDistanceSlider.value, flipNormalsFlag)
+      self.logic.pinBoundary(self.patch)
       self.patch.gridModel.SetDisplayVisibility(False)
       self.patch.gridNode.LockedOn()
 
@@ -932,50 +935,104 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
         """
         ScriptedLoadableModuleLogic.__init__(self)
 
+    def closestSurfacePoints(self, modelNode, points):
+        """
+        Closest points on the model surface. The cell locator is kept until the model changes.
+        """
+        polyData = modelNode.GetPolyData()
+        cacheKey = (modelNode.GetID(), polyData.GetMTime())
+        if getattr(PlaceLandmarkGridLogic, "_surfaceLocatorKey", None) != cacheKey:
+          locator = vtk.vtkStaticCellLocator()
+          locator.SetDataSet(polyData)
+          locator.BuildLocator()
+          PlaceLandmarkGridLogic._surfaceLocator = locator
+          PlaceLandmarkGridLogic._surfaceLocatorKey = cacheKey
+        locator = PlaceLandmarkGridLogic._surfaceLocator
+        closestPoint = [0.0, 0.0, 0.0]
+        cellId = vtk.reference(0)
+        subId = vtk.reference(0)
+        distance2 = vtk.reference(0.0)
+        projected = []
+        for point in points:
+          locator.FindClosestPoint([float(point[0]), float(point[1]), float(point[2])], closestPoint, cellId, subId, distance2)
+          projected.append(list(closestPoint))
+        return np.array(projected)
+
+    def edgePoints(self, curveNode, count, startPoint, endPoint, modelNode):
+        """
+        Points at equal steps along an edge of a patch, from startPoint to endPoint (the two corners).
+        The edge follows the surface-constrained edge curve through the edge midpoint.
+        Each half (corner to midpoint) is sampled separately, so the midpoint stays the middle grid point.
+        The points depend only on the two corners, the midpoint and the surface, so two patches that share
+        an edge get the same points on it, whatever the shape of the rest of each patch.
+        The corners are returned exactly as given: resampling a surface-constrained curve can move its own
+        end points, so the ends of the curve are not trusted, and curve points that do not advance from one
+        end of a half towards the other are dropped. The points between the corners are put on the model surface.
+        """
+        curvePoints = curveNode.GetCurvePointsWorld()
+        points = np.array([curvePoints.GetPoint(i) for i in range(curvePoints.GetNumberOfPoints())])
+        midIndex = curveNode.GetCurvePointIndexFromControlPointIndex(1)
+        startPoint = np.array(startPoint, dtype=float)
+        endPoint = np.array(endPoint, dtype=float)
+        midPoint = points[midIndex].copy()
+        # Always work from the same end of the edge, so the result does not depend on the direction it was drawn in
+        reverse = tuple(startPoint) > tuple(endPoint)
+        if reverse:
+          points = points[::-1]
+          midIndex = len(points) - 1 - midIndex
+          startPoint, endPoint = endPoint, startPoint
+        half = (count - 1) // 2
+        samples = []
+        for segment, fromPoint, toPoint, includeEnd in ((points[1:midIndex], startPoint, midPoint, False), (points[midIndex + 1:-1], midPoint, endPoint, True)):
+          chord = toPoint - fromPoint
+          chordLength2 = float(np.dot(chord, chord))
+          kept = [fromPoint]
+          lastPosition = 0.0
+          for point in segment:
+            position = float(np.dot(point - fromPoint, chord)) / chordLength2
+            offset = np.linalg.norm((point - fromPoint) - position * chord)
+            if lastPosition < position < 1.0 and offset < 0.25 * math.sqrt(chordLength2):
+              kept.append(point)
+              lastPosition = position
+          kept.append(toPoint)
+          kept = np.array(kept)
+          arcLength = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(kept, axis=0), axis=1))])
+          for k in range(half + (1 if includeEnd else 0)):
+            position = arcLength[-1] * k / half
+            samples.append([np.interp(position, arcLength, kept[:, dim]) for dim in range(3)])
+        samples = np.array(samples)
+        samples[1:-1] = self.closestSurfacePoints(modelNode, samples[1:-1])
+        if reverse:
+          samples = samples[::-1]
+        return samples
+
     def placeGrid(self, gridResolution, patch):
-        error = 0.0003
-        gridPointNumber = gridResolution*gridResolution
+        """
+        Warp the flat grid onto the patch. Every point on the boundary of the grid is tied to a point at an
+        equal step along the corresponding edge curve; the interior follows from the thin-plate spline through them.
+        """
         gridNode = patch.gridNode
-        # set up transform between base lms and current lms
+        for cornerNode in (patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2):
+          gridNode.AddControlPoint(cornerNode.GetNthControlPointPosition(0))
+        gridPointNumber = gridResolution*gridResolution
+        # grid index of corner 0..3, and the index step along the edge that starts at that corner
+        edgeStarts = [0, gridResolution-1, gridPointNumber-1, gridPointNumber-gridResolution]
+        edgeSteps = [1, gridResolution, -1, -gridResolution]
+        edgeCurves = [patch.gridLine0, patch.gridLine1, patch.gridLine2, patch.gridLine3]
+        corners = [cornerNode.GetNthControlPointPosition(0) for cornerNode in (patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2, patch.cornerPoint3)]
         sourcePoints = vtk.vtkPoints()
         targetPoints = vtk.vtkPoints()
-        sourcePoints.InsertNextPoint(patch.cornerPoint0.GetNthControlPointPosition(0))
-        sourcePoints.InsertNextPoint(patch.cornerPoint1.GetNthControlPointPosition(0))
-        sourcePoints.InsertNextPoint(patch.cornerPoint2.GetNthControlPointPosition(0))
-
-        for i in range(3):
-          point = sourcePoints.GetPoint(i)
-          gridNode.AddControlPoint(point)
-        gridNumber = gridNode.GetNumberOfControlPoints()
-        gridResMid = int((gridResolution-1)/2)
-        #get source points from grid corners and midpoints
-        gridCorners = [gridNode.GetNthControlPointPosition(0), gridNode.GetNthControlPointPosition(gridResolution-1), gridNode.GetNthControlPointPosition(gridPointNumber-gridResolution), gridNode.GetNthControlPointPosition(gridPointNumber-1)]
-        gridMidPoints = [gridNode.GetNthControlPointPosition(gridResMid), gridNode.GetNthControlPointPosition(int(((gridNumber-1)/2)-gridResMid)), gridNode.GetNthControlPointPosition(int(((gridNumber-1)/2)+gridResMid)), gridNode.GetNthControlPointPosition(gridPointNumber-gridResMid-1)]
-        curveCorners=[]
-        #get target points from placed curve
-        targetPoints.InsertNextPoint(patch.cornerPoint0.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.cornerPoint1.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.cornerPoint2.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.cornerPoint3.GetNthControlPointPosition(0))
-        for i in range(4):
-          point = targetPoints.GetPoint(i)
-          curveCorners.append(point)
-
-        for corner in gridCorners:
-          if not np.isclose(curveCorners, corner, error).any():
-            sourcePoints.InsertNextPoint(corner)
-
-        if sourcePoints.GetNumberOfPoints() != targetPoints.GetNumberOfPoints():
-          print("Grid corners already at curve corners")
-          sourcePoints = targetPoints
-
-        # add midpoints
-        for gridMidPoint in gridMidPoints:
-            sourcePoints.InsertNextPoint(gridMidPoint)
-        targetPoints.InsertNextPoint(patch.midPoint0.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.midPoint3.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.midPoint1.GetNthControlPointPosition(0))
-        targetPoints.InsertNextPoint(patch.midPoint2.GetNthControlPointPosition(0))
+        patch.boundaryIndexes = []
+        patch.boundaryPoints = []
+        for edge in range(4):
+          samples = self.edgePoints(edgeCurves[edge], gridResolution, corners[edge], corners[(edge+1) % 4], patch.constraintNode)
+          # the last point of an edge is the first point of the next one
+          for k in range(gridResolution-1):
+            gridIndex = edgeStarts[edge] + k*edgeSteps[edge]
+            sourcePoints.InsertNextPoint(gridNode.GetNthControlPointPosition(gridIndex))
+            targetPoints.InsertNextPoint(samples[k])
+            patch.boundaryIndexes.append(gridIndex)
+            patch.boundaryPoints.append(samples[k])
 
         transform = vtk.vtkThinPlateSplineTransform()
         transform.SetSourceLandmarks( sourcePoints )
@@ -987,6 +1044,14 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
         gridNode.SetAndObserveTransformNodeID(transformNode.GetID())
         gridNode.HardenTransform()
         slicer.mrmlScene.RemoveNode(transformNode)
+
+    def pinBoundary(self, patch):
+        """
+        Put the boundary points of the grid back on their edge curves. Relaxation and projection are meant
+        for the interior; the boundary is already on the surface and must stay identical between patches.
+        """
+        for gridIndex, point in zip(patch.boundaryIndexes, patch.boundaryPoints):
+          patch.gridNode.SetNthControlPointPosition(gridIndex, point)
 
     def flipSurfacePatchOrientation(self, gridModelNode):
       reverse = vtk.vtkReverseSense()
