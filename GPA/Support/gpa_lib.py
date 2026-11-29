@@ -568,6 +568,62 @@ def checkSurfaceFrame(allLandmarkSets, surfaceIndices, surfaces, tolerance=0.05)
     return ratios
 
 
+def _beSign(k):
+    """Sign that makes trace(D' L D) the (non-negative) bending energy.  The 3D
+    kernel |r| is conditionally negative definite, so for k == 3 the
+    _gm_Ltemplate block is negative semi-definite and the energy is -trace(D' L D);
+    the 2D kernel r^2 log r gives a positive semi-definite block.  The closed-form
+    slide only solves for the stationary point and does not depend on the sign."""
+    return -1.0 if k == 3 else 1.0
+
+
+def _slideObjective(y, ref, L, useProcD):
+    """Bending energy of the TPS from ref to y (D = y - ref), or the squared
+    Procrustes distance ||y - ref||^2.  Both are >= 0."""
+    D = y - ref
+    if useProcD:
+        return float(np.sum(D * D))
+    return _beSign(y.shape[1]) * float(np.sum(D * (L @ D)))
+
+
+def _gradientStep(y, ref, L, surf, surfPCs, useProcD, projectFn, maxHalvings=20):
+    """One projected-gradient step on the sliding objective.
+
+    The gradient (2 L D for bending energy, 2 D for Procrustes distance; D = y - ref)
+    is restricted to the surface semilandmarks and to each one's tangent plane.
+    The step length minimises the objective along that direction (exact for
+    these quadratic objectives); the moved points are then put back on the
+    surface by projectFn.  If the objective does not decrease, the step is
+    halved; after maxHalvings failures y is returned unchanged.
+    Returns (newY, objectiveBefore, objectiveAfter).
+    """
+    p1, p2 = surfPCs
+    T1 = p1[surf]
+    T2 = p2[surf]
+    D = y - ref
+    sgn = _beSign(y.shape[1])
+    G = 2.0 * D if useProcD else 2.0 * sgn * (L @ D)
+    g = G[surf]
+    gT = np.sum(g * T1, axis=1)[:, None] * T1 + np.sum(g * T2, axis=1)[:, None] * T2
+    step = np.zeros_like(y)
+    step[surf] = gT
+    gg = float(np.sum(step * step))
+    f0 = _slideObjective(y, ref, L, useProcD)
+    if gg == 0.0:
+        return y, f0, f0
+    curv = 2.0 * gg if useProcD else 2.0 * sgn * float(np.sum(step * (L @ step)))
+    eta = gg / curv if curv > 0 else 1.0
+    for _ in range(maxHalvings):
+        yNew = y - eta * step
+        if projectFn is not None:
+            yNew = projectFn(yNew)
+        f1 = _slideObjective(yNew, ref, L, useProcD)
+        if f1 < f0:
+            return yNew, f0, f1
+        eta *= 0.5
+    return y, f0, f0
+
+
 def _projectorFor(surfaces, j):
     s = surfaces[j]
     if isinstance(s, SurfaceProjector):
@@ -580,7 +636,8 @@ def _projectorFor(surfaces, j):
 
 def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE',
                     tangentSource='mesh', projectToSurface=True, rot_pts=None,
-                    max_iter=10, tol=1e-4, keepSurfaces=True, checkFrame=True):
+                    max_iter=10, tol=1e-4, keepSurfaces=True, checkFrame=True,
+                    solver='closed', tolMove=1e-5, iterCallback=None):
     """Sliding semilandmark GPA with the surface constraint enforced.
 
     allLandmarkSets : (p, 3, n) landmarks in each specimen's own (Slicer RAS) frame.
@@ -594,10 +651,26 @@ def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE
     projectToSurface: project slid semilandmarks onto the mesh after each slide.
     keepSurfaces    : keep every mesh's locator in memory (fast); False rebuilds
                       it each time (for large samples of large meshes).
+    solver          : 'closed' -- each iteration moves every specimen to the
+                      minimiser of the objective on its tangent planes (geomorph's
+                      one-step solve), stopping on geomorph's criterion (tol);
+                      'gradient' -- each iteration takes one projected-gradient
+                      step per specimen (_gradientStep), stopping when the mean
+                      semilandmark displacement of the iteration falls below
+                      tolMove (in the landmarks' units, e.g. mm).
+    Both solvers re-superimpose and update the mean after every iteration and stop
+    at max_iter at the latest.
+    iterCallback    : optional function(iteration, physicalList) called after
+                      every iteration (e.g. to record a trajectory).
     Returns a dict with 'aligned' (list of (p, 3) Procrustes coordinates, before
     the tangent-space projection), 'mean', 'physical' (list of (p, 3) slid
-    coordinates in each specimen's own frame), 'iterations' and 'Q'.
+    coordinates in each specimen's own frame), 'iterations', 'Q', and 'history'
+    (per iteration: mean semilandmark displacement in the landmarks' units, the
+    summed objective, and the squared distance between the unit-size mean shapes
+    before and after the iteration).
     """
+    if solver not in ('closed', 'gradient'):
+        raise ValueError("solver must be 'closed' or 'gradient'")
     A = np.asarray(allLandmarkSets, dtype=float)
     p, k, n = A.shape
     if k != 3:
@@ -644,19 +717,37 @@ def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE
     it = 1
     ss0 = np.sum(_gm_sum_list(Y)[rot_pts, :] ** 2) / n
     Q = ss0
-    while Q > tol:
+    history = []
+    while True:
+        if solver == 'closed' and not Q > tol:
+            break
         it += 1
         L = None if useProcD else _gm_Ltemplate(ref)
         slid = []
+        moved = 0.0
+        objective = 0.0
         for j in range(n):
             pr = projector(j)
-            surfPCs = _surfPCsFor(Y[j], surf, tangentSource, pr, toPhys(Y[j], j), R[j])
-            ys = _slideOnce(Y[j], ref, L, surf, surfPCs, useProcD)
+            xBefore = toPhys(Y[j], j)
+            surfPCs = _surfPCsFor(Y[j], surf, tangentSource, pr, xBefore, R[j])
             if projectToSurface:
-                xs = toPhys(ys, j)
-                xs[surf], _ = pr.closest(xs[surf])
-                ys = toAligned(xs, j)
+                def projectFn(yy, j=j, pr=pr):
+                    xx = toPhys(yy, j)
+                    xx[surf], _ = pr.closest(xx[surf])
+                    return toAligned(xx, j)
+            else:
+                projectFn = None
+            if solver == 'gradient':
+                ys, _, fAfter = _gradientStep(Y[j], ref, L, surf, surfPCs, useProcD, projectFn)
+            else:
+                ys = _slideOnce(Y[j], ref, L, surf, surfPCs, useProcD)
+                if projectFn is not None:
+                    ys = projectFn(ys)
+                fAfter = _slideObjective(ys, ref, L, useProcD)
+            objective += fAfter
+            moved += float(np.mean(np.linalg.norm(toPhys(ys, j)[surf] - xBefore[surf], axis=1)))
             slid.append(ys)
+        refBefore = _gm_cs_scale(ref)
         ss = np.sum(_gm_sum_list(slid)[rot_pts, :] ** 2) / n
         Ms = _gm_cs_scale(ref)
         for j in range(n):
@@ -664,12 +755,18 @@ def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE
             Y[j] = slid[j] @ Rk.T
             R[j] = Rk @ R[j]
         ref = _gm_cs_scale(_gm_sum_list(Y) / n)
+        history.append((moved / n, objective, float(np.sum((ref - refBefore) ** 2))))
         Q = abs(ss0 - ss)
         ss0 = ss
+        if iterCallback is not None:
+            iterCallback(len(history), [toPhys(Y[j], j) for j in range(n)])
         if it >= max_iter:
             break
+        if solver == 'gradient' and history[-1][0] < tolMove:
+            break
     physical = [toPhys(Y[j], j) for j in range(n)]
-    return {'aligned': Y, 'mean': ref, 'physical': physical, 'iterations': it + 1, 'Q': Q}
+    return {'aligned': Y, 'mean': ref, 'physical': physical, 'iterations': it + 1, 'Q': Q,
+            'history': history}
 
 
 def runGPAWithSliders(allLandmarkSets, surfaceIndices=None, curves=None,
