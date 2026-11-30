@@ -898,7 +898,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       inputsLayout.addRow("Landmarks folder: ", self.transferLandmarkDir)
       self.transferOutputDir = ctk.ctkPathLineEdit()
       self.transferOutputDir.filters = ctk.ctkPathLineEdit.Dirs
-      self.transferOutputDir.setToolTip("Folder for the results. Must be different from the landmarks folder; the input files are never changed.")
+      self.transferOutputDir.setToolTip("Folder for the results: merged_landmarks (one file per specimen), records (what was moved, for reopening) and transfer_report.csv. Must be different from the landmarks folder; the input files are never changed.")
       inputsLayout.addRow("Output folder: ", self.transferOutputDir)
       self.transferScanButton = qt.QPushButton("Find specimens")
       self.transferScanButton.setToolTip("List the specimens that have both a model and a landmark file, with the status of any earlier results in the output folder.")
@@ -960,10 +960,11 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.updateTransferButtons()
 
     def transferRecordPath(self, name):
-      return os.path.join(self.transferOutputDir.currentPath, name + ".transfer.json")
+      return os.path.join(self.transferOutputDir.currentPath, "records", name + ".transfer.json")
 
     def transferMergedPath(self, name):
-      return os.path.join(self.transferOutputDir.currentPath, name + ".mrk.json")
+      # the merged landmark files are alone in their folder, so the folder can be given to GPA as it is
+      return os.path.join(self.transferOutputDir.currentPath, "merged_landmarks", name + ".mrk.json")
 
     def transferPathsProblem(self):
       """A message if the template and folders are not usable, otherwise None."""
@@ -1221,7 +1222,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         if specimen["status"] == "not processed":
           specimen["notes"] = "; ".join(notes) + (" " if notes else "") + "(not saved yet)"
         slicer.app.processEvents()
-        slicer.util.resetThreeDViews()
+        self.frameModelInViews(modelNode)
       except Exception as e:
         import traceback
         logging.error(f"PlaceLandmarkGrid: could not open {name}: {traceback.format_exc()}")
@@ -1234,6 +1235,35 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.transferStatusLabel.text = "{}: {}".format(name, "; ".join(notes) if notes else "no problems found")
       return status, notes
 
+    def frameModelInViews(self, modelNode):
+      """
+      Centre the model in every 3D view and zoom to it. The direction the user is looking from is kept,
+      so once a specimen has been turned to a useful side, the next ones open the same way.
+      """
+      bounds = [0.0] * 6
+      modelNode.GetRASBounds(bounds)
+      center = np.array([(bounds[0] + bounds[1]) / 2, (bounds[2] + bounds[3]) / 2, (bounds[4] + bounds[5]) / 2])
+      size = max(bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4])
+      if size <= 0:
+        return
+      layoutManager = slicer.app.layoutManager()
+      for viewIndex in range(layoutManager.threeDViewCount):
+        viewNode = layoutManager.threeDWidget(viewIndex).mrmlViewNode()
+        cameraNode = slicer.modules.cameras.logic().GetViewActiveCameraNode(viewNode)
+        if cameraNode is None:
+          continue
+        camera = cameraNode.GetCamera()
+        direction = np.array(camera.GetPosition()) - np.array(camera.GetFocalPoint())
+        length = np.linalg.norm(direction)
+        direction = direction / length if length > 0 else np.array([0.0, 0.0, 1.0])
+        wasModifying = cameraNode.StartModify()
+        camera.SetFocalPoint(*center)
+        camera.SetPosition(*(center + direction * size * 3.0))
+        camera.SetParallelScale(size * 0.6)
+        viewNode.SetFieldOfView(size * 0.6)
+        cameraNode.ResetClippingRange()
+        cameraNode.EndModify(wasModifying)
+
     def onTransferSave(self):
       self.saveTransferSpecimen(reviewed=True)
 
@@ -1243,6 +1273,8 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       if name is None:
         return False
       landmarkNode = self.transferNodes[1]
+      for folder in ("merged_landmarks", "records"):
+        os.makedirs(os.path.join(self.transferOutputDir.currentPath, folder), exist_ok=True)
       status, notes = "ok", []
       fixedNumber = semiNumber = 0
       try:
