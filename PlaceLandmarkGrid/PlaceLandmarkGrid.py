@@ -698,9 +698,9 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
               other.midPointEdited[otherEdge] = True
               affected.append(other)
       patch.midPointEdited[edge] = True
+      self.transferDirty = True
       self.rebuildPatches(affected)
       self.updateMidPointStatus()
-      self.transferDirty = True
       return [p.name for p in affected]
 
     def rebuildPatches(self, patches):
@@ -765,6 +765,9 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           lines.append(f"{patch.name}: {reason}")
           logging.warning(f"PlaceLandmarkGrid: {patch.name}: {reason}")
       self.patchCheckLabel.text = "\n".join(lines) if lines else ("Patch checks: no problems found" if self.patchList else "")
+      if getattr(self, "transferCurrent", None) and getattr(self, "transferDirty", False):
+        # the open specimen was changed: show the new check result in the Template Transfer tab too
+        self.transferStatusLabel.text = "{} (changed, not saved yet): {}".format(self.transferCurrent, "; ".join(lines) if lines else "no problems found")
       return lines
 
     def linkPatchToLandmarks(self, patch):
