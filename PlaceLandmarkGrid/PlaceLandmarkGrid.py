@@ -91,7 +91,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         mergeTabLayout = qt.QFormLayout(mergeTab)
 
         tabsWidget.addTab(gridTab, "Place Grids")
-        tabsWidget.addTab(mergeTab, "Merge Grids")
+        tabsWidget.addTab(mergeTab, "Manual Merge")
         transferTab = qt.QWidget()
         transferTabLayout = qt.QFormLayout(transferTab)
         tabsWidget.addTab(transferTab, "Template Transfer")
@@ -256,6 +256,17 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         self.loadTemplateButton.enabled = False
         parametersFormLayout.addRow(self.loadTemplateButton)
 
+        #
+        # Merge all patches
+        #
+        self.mergeAllButton = qt.QPushButton("Merge all patches")
+        self.mergeAllButton.setToolTip("Make one point list from all patches and the selected point list. Patches that sit on landmarks of that list are merged exactly: each point on a shared edge is kept once and each corner is the landmark. Other patches are merged by distance, with the tolerance set in the Manual Merge tab.")
+        self.mergeAllButton.enabled = False
+        parametersFormLayout.addRow(self.mergeAllButton)
+        self.mergeAllStatusLabel = qt.QLabel("")
+        self.mergeAllStatusLabel.setWordWrap(True)
+        parametersFormLayout.addRow(self.mergeAllStatusLabel)
+
         # Create logic class. Logic implements all computations that should be possible to run
         # in batch mode, without a graphical user interface.
         self.logic = PlaceLandmarkGridLogic()
@@ -273,6 +284,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         self.fiducialSelector.currentNodeChanged.connect(self.onFiducialNodeSelectionChanged)
         self.createTemplateButton.clicked.connect(self.onCreateTemplateButtonClicked)
         self.loadTemplateButton.clicked.connect(self.onLoadTemplateButtonClicked)
+        self.mergeAllButton.connect('clicked(bool)', self.onMergeAllPatches)
         self.sampleRate.connect('valueChanged(double )', self.onSampleRateChanged)
         self.projectionDistanceSlider.connect('valueChanged(double )', self.onResampleGrid)
 
@@ -724,6 +736,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
     def updateMidPointStatus(self):
       edited = [patch.name for patch in self.patchList if any(patch.midPointEdited)]
       self.resetMidPointsButton.enabled = bool(edited)
+      self.mergeAllButton.enabled = any(patch.hasGrid for patch in self.patchList)
       self.midPointStatusLabel.text = ("Edited midpoints on: " + ", ".join(edited)) if edited else "No edited midpoints"
 
     def removeLandmarkObservers(self):
@@ -1205,6 +1218,9 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           if notes:
             status = "flagged"
         self.transferDirty = False
+        if specimen["status"] == "not processed":
+          specimen["notes"] = "; ".join(notes) + (" " if notes else "") + "(not saved yet)"
+        slicer.app.processEvents()
         slicer.util.resetThreeDViews()
       except Exception as e:
         import traceback
@@ -1396,6 +1412,42 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           removedPatch.removeSurfaceNodes()
           self.updateMidPointStatus()
           self.updatePatchChecks()
+
+    def onMergeAllPatches(self):
+      """
+      Merge every patch with the selected point list into one new point list, and say how it was done.
+      """
+      patches = [patch for patch in self.patchList if patch.hasGrid]
+      if not patches:
+        return
+      landmarkNode = self.fiducialSelector.currentNode()
+      logic = PlaceLandmarkGridLogic()
+      gridNodeList = vtk.vtkCollection()
+      for patch in patches:
+        gridNodeList.AddItem(patch.gridNode)
+      markupNodeList = vtk.vtkCollection()
+      if landmarkNode:
+        markupNodeList.AddItem(landmarkNode)
+      mergedNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsFiducialNode', "mergedGridMarkupsNode")
+      mergedNode.GetDisplayNode().SetSelectedColor([1, 0, 1])
+      mergedNode.GetDisplayNode().SetTextScale(0)
+      linkedPatches = logic.linkedPatchesForMerge(gridNodeList, markupNodeList, self.patchList)
+      try:
+        if linkedPatches:
+          logic.mergeLinkedPatches(linkedPatches, landmarkNode, mergedNode)
+          how = "each shared point kept once, no tolerance used"
+        else:
+          tolerance = self.mergeToleranceSlider.value
+          logic.mergePointsAndGrids(gridNodeList, markupNodeList, mergedNode, tolerance)
+          how = "by distance with tolerance %.2f, because not every patch sits on landmarks of the selected point list" % tolerance
+      except ValueError as e:
+        slicer.mrmlScene.RemoveNode(mergedNode)
+        self.mergeAllStatusLabel.text = "Not merged: %s" % e
+        return None
+      mergedNode.SetLocked(True)
+      descriptions = [mergedNode.GetNthControlPointDescription(i) for i in range(mergedNode.GetNumberOfControlPoints())]
+      self.mergeAllStatusLabel.text = "%s: %d points (%d semi-landmarks, %d landmarks); %s." % (mergedNode.GetName(), len(descriptions), descriptions.count("Semi"), descriptions.count("Fixed"), how)
+      return mergedNode
 
     def onMergeGridButton(self):
       logic =  PlaceLandmarkGridLogic()
