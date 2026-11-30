@@ -734,6 +734,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           reasons = patchQuality(patch)[1]
         except Exception as e:
           logging.warning("PlaceLandmarkGrid: could not check %s: %s" % (patch.name, e))
+          lines.append("%s: could not be checked (%s)" % (patch.name, e))
           continue
         for reason in reasons:
           lines.append("%s: %s" % (patch.name, reason))
@@ -1344,14 +1345,14 @@ def patchQuality(patch):
         if np.dot(np.cross(v, u), meanN) * np.sign(np.dot(cn.reshape(-1, 3) @ meanN, np.ones((r - 1) ** 2))) < 0: ang = 360 - ang
         angles.append(float(ang))
     q["maxCornerAngle"] = max(angles)
-    if q["maxCornerAngle"] > 170: reasonumpy_support.append("outline is straight or bent inward at a corner (%.0f degrees): the four landmarks do not make a proper four-sided patch here" % q["maxCornerAngle"])
-    elif q["minNeighborCellAgreement"] < 0.0: reasonumpy_support.append("grid folds over itself")
-    if q["cellAreaRatio"] > 8: reasonumpy_support.append("grid cells very uneven in size (x%.0f)" % q["cellAreaRatio"])
-    if q["pointsFacingAway"] > 0: reasonumpy_support.append("%d grid point(s) on a surface facing away from the patch" % q["pointsFacingAway"])
-    if q["cornersFacingAway"] > 0: reasonumpy_support.append("%d corner landmark(s) on a surface facing away from the patch" % q["cornersFacingAway"])
-    if q["maxEdgeStepRatio"] > 1.5: reasonumpy_support.append("uneven spacing along an edge (x%.1f)" % q["maxEdgeStepRatio"])
-    if q["maxEdgeWander"] > 1.3: reasonumpy_support.append("an edge curve wanders (x%.1f the direct surface path)" % q["maxEdgeWander"])
-    if q.get("maxJump", 0) > 0.75: reasonumpy_support.append("an interior point sits far from its neighbours")
+    if q["maxCornerAngle"] > 170: reasons.append("outline is straight or bent inward at a corner (%.0f degrees): the four landmarks do not make a proper four-sided patch here" % q["maxCornerAngle"])
+    elif q["minNeighborCellAgreement"] < 0.0: reasons.append("grid folds over itself")
+    if q["cellAreaRatio"] > 8: reasons.append("grid cells very uneven in size (x%.0f)" % q["cellAreaRatio"])
+    if q["pointsFacingAway"] > 0: reasons.append("%d grid point(s) on a surface facing away from the patch" % q["pointsFacingAway"])
+    if q["cornersFacingAway"] > 0: reasons.append("%d corner landmark(s) on a surface facing away from the patch" % q["cornersFacingAway"])
+    if q["maxEdgeStepRatio"] > 1.5: reasons.append("uneven spacing along an edge (x%.1f)" % q["maxEdgeStepRatio"])
+    if q["maxEdgeWander"] > 1.3: reasons.append("an edge curve wanders (x%.1f the direct surface path)" % q["maxEdgeWander"])
+    if q.get("maxJump", 0) > 0.75: reasons.append("an interior point sits far from its neighbours")
     return q, reasons
 
 
