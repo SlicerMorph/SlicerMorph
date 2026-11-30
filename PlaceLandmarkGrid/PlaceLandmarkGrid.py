@@ -663,6 +663,8 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       if owner is None:
         return []
       patch, edge = owner
+      for linkedPatch in self.patchList:
+        linkedPatch.updateLandmarkIndexes()
       affected = [patch]
       position = caller.GetNthControlPointPosition(0)
       if getattr(patch, "landmarkIndexes", None):
@@ -733,12 +735,12 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         try:
           reasons = patchQuality(patch)[1]
         except Exception as e:
-          logging.warning("PlaceLandmarkGrid: could not check %s: %s" % (patch.name, e))
-          lines.append("%s: could not be checked (%s)" % (patch.name, e))
+          logging.warning(f"PlaceLandmarkGrid: could not check {patch.name}: {e}")
+          lines.append(f"{patch.name}: could not be checked ({e})")
           continue
         for reason in reasons:
-          lines.append("%s: %s" % (patch.name, reason))
-          logging.warning("PlaceLandmarkGrid: %s: %s" % (patch.name, reason))
+          lines.append(f"{patch.name}: {reason}")
+          logging.warning(f"PlaceLandmarkGrid: {patch.name}: {reason}")
       self.patchCheckLabel.text = "\n".join(lines) if lines else ("Patch checks: no problems found" if self.patchList else "")
       return lines
 
@@ -761,6 +763,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         indexes.append(closest)
       patch.landmarkNode = landmarkNode
       patch.landmarkIndexes = indexes
+      patch.landmarkIDs = [landmarkNode.GetNthControlPointID(index) for index in indexes]
       patch.setLockPatch(False)
       if not hasattr(self, "landmarkObserverTags"):
         self.landmarkObserverTags = {}
@@ -817,6 +820,11 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       for patch in list(self.patchList):
         if getattr(patch, "landmarkNode", None) is None or patch.landmarkNode.GetID() != caller.GetID():
           continue
+        if not patch.updateLandmarkIndexes():
+          logging.warning("PlaceLandmarkGrid: a corner landmark of %s was deleted; the patch no longer follows the landmarks." % patch.name)
+          patch.landmarkNode = None
+          patch.landmarkIndexes = None
+          continue
         cornerNodes = (patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2, patch.cornerPoint3)
         positions = [np.array(caller.GetNthControlPointPosition(index)) for index in patch.landmarkIndexes]
         moved = [k for k in range(4) if np.linalg.norm(positions[k] - np.array(cornerNodes[k].GetNthControlPointPosition(0))) > 1e-6]
@@ -831,7 +839,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           rebuilt.append(patch.name)
         except Exception:
           import traceback
-          logging.error("PlaceLandmarkGrid: could not rebuild %s after a landmark moved: %s" % (patch.name, traceback.format_exc()))
+          logging.error(f"PlaceLandmarkGrid: could not rebuild {patch.name} after a landmark moved: {traceback.format_exc()}")
       self.patch = currentPatch
       self.updateMidPointStatus()
       self.updatePatchChecks()
@@ -1075,6 +1083,19 @@ class InteractivePatch:
     for oldNode in oldNodes:
       slicer.mrmlScene.RemoveNode(oldNode)
 
+  def updateLandmarkIndexes(self):
+    """
+    Landmarks are followed by their ID, so the tie survives adding or deleting other landmarks in the list.
+    Returns False if the patch is not tied to landmarks or one of its landmarks no longer exists.
+    """
+    if getattr(self, "landmarkNode", None) is None or self.landmarkNode.GetScene() is None:
+      return False
+    indexes = [self.landmarkNode.GetNthControlPointIndexByID(landmarkID) for landmarkID in self.landmarkIDs]
+    if min(indexes) < 0:
+      return False
+    self.landmarkIndexes = indexes
+    return True
+
   def removeSurfaceNodes(self):
     """Remove the hidden working surfaces of this patch from the scene."""
     if self.constraintNode is self.fullModel:
@@ -1268,6 +1289,9 @@ def makeFacingSubmesh(modelNode, anchors, name="patchSurface", minAgreement=0.2)
     idx = np.where(box)[0]
     ref = referenceNormalsAt(m["C"][idx], anchors, refN)
     keep = idx[(m["N"][idx] * ref).sum(axis=1) > minAgreement]
+    if len(keep) == 0:
+        # nothing faces the expected way here: use every nearby face, or the whole model, so there is a surface to work on
+        keep = idx if len(idx) else np.arange(len(m["T"]))
     T = m["T"][keep]
     used, inv = np.unique(T, return_inverse=True)
     pts = vtk.vtkPoints(); pts.SetData(numpy_support.numpy_to_vtk(m["P"][used], deep=True))
@@ -1708,6 +1732,8 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
         patch = patchByGridID.get(gridNode.GetID())
         if patch is None or getattr(patch, "landmarkNode", None) is None or patch.landmarkNode.GetID() != landmarkNode.GetID():
           return None
+        if not patch.updateLandmarkIndexes():
+          return None
         patches.append(patch)
       return patches
 
@@ -1736,6 +1762,9 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
       edgeResolution = {}
       for patch in patches:
         resolution = int(patch.resolution)
+        for cornerNode, index in zip((patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2, patch.cornerPoint3), patch.landmarkIndexes):
+          if np.linalg.norm(np.array(cornerNode.GetNthControlPointPosition(0)) - np.array(landmarkNode.GetNthControlPointPosition(index))) > 1e-3:
+            raise ValueError("a corner of %s is not on landmark %d any more. Move that landmark slightly to rebuild the patch, then merge again." % (patch.name, index+1))
         if len(set(patch.landmarkIndexes)) != 4:
           raise ValueError("%s does not have four different corner landmarks." % patch.name)
         for edge in range(4):
