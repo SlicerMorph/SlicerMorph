@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import time
 import qt
 import vtk
 import ctk
@@ -91,6 +92,9 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
 
         tabsWidget.addTab(gridTab, "Place Grids")
         tabsWidget.addTab(mergeTab, "Merge Grids")
+        transferTab = qt.QWidget()
+        transferTabLayout = qt.QFormLayout(transferTab)
+        tabsWidget.addTab(transferTab, "Template Transfer")
 
         self.layout.addWidget(tabsWidget)
         #
@@ -354,6 +358,9 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         self.mergeGridButton.connect('clicked(bool)', self.onMergeGridButton)
         self.gridView.connect('currentItemChanged(vtkIdType)', self.updateMergeGridButton)
         self.markupsGridView.connect('currentItemChanged(vtkIdType)', self.updateMergeGridButton)
+
+        ################## Template transfer tab
+        self.setupTransferTab(transferTabLayout)
 
     @vtk.calldata_type(vtk.VTK_INT)
     def onSampleRateChanged(self):
@@ -633,6 +640,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       gridName = "gridPatch_" + str(self.patchCounter)
       constraintNode = self.modelSelector.currentNode()
       self.patch = InteractivePatch(self.outlineCurve, constraintNode, str(self.patchCounter))
+      self.patch.outlineCurve = self.outlineCurve
       self.updatingNodesActive = False
       if self.gridSelector.currentIndex>0:
         lastPatch = self.patchList[self.gridSelector.currentIndex-1]
@@ -680,6 +688,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       patch.midPointEdited[edge] = True
       self.rebuildPatches(affected)
       self.updateMidPointStatus()
+      self.transferDirty = True
       return [p.name for p in affected]
 
     def rebuildPatches(self, patches):
@@ -710,6 +719,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         patch.resetMidPoints()
       self.rebuildPatches(list(self.patchList))
       self.updateMidPointStatus()
+      self.transferDirty = True
 
     def updateMidPointStatus(self):
       edited = [patch.name for patch in self.patchList if any(patch.midPointEdited)]
@@ -841,13 +851,470 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           import traceback
           logging.error(f"PlaceLandmarkGrid: could not rebuild {patch.name} after a landmark moved: {traceback.format_exc()}")
       self.patch = currentPatch
+      if rebuilt:
+        self.transferDirty = True
       self.updateMidPointStatus()
       self.updatePatchChecks()
       logging.info("PlaceLandmarkGrid: rebuilt %s after landmark move" % rebuilt)
       return rebuilt
 
+    #
+    # Template transfer: apply a template to a folder of specimens, then review and adjust them one at a time
+    #
+    TRANSFER_MODEL_EXTENSIONS = (".ply", ".obj", ".vtk", ".vtp", ".stl")
+    TRANSFER_LANDMARK_EXTENSIONS = (".mrk.json", ".fcsv")
+    TRANSFER_COLORS = {"ok": "#2e7d32", "flagged": "#e65100", "error": "#c62828", "not processed": "#757575"}
+
+    def setupTransferTab(self, transferTabLayout):
+      inputsButton = ctk.ctkCollapsibleButton()
+      inputsButton.text = "Template and folders"
+      transferTabLayout.addRow(inputsButton)
+      inputsLayout = qt.QFormLayout(inputsButton)
+      self.transferTemplatePath = ctk.ctkPathLineEdit()
+      self.transferTemplatePath.filters = ctk.ctkPathLineEdit.Files
+      self.transferTemplatePath.nameFilters = ["Template (*.json)"]
+      self.transferTemplatePath.setToolTip("Template file made with 'Create template' in the Place Grids tab.")
+      inputsLayout.addRow("Template: ", self.transferTemplatePath)
+      self.transferModelDir = ctk.ctkPathLineEdit()
+      self.transferModelDir.filters = ctk.ctkPathLineEdit.Dirs
+      self.transferModelDir.setToolTip("Folder with one model file per specimen.")
+      inputsLayout.addRow("Models folder: ", self.transferModelDir)
+      self.transferLandmarkDir = ctk.ctkPathLineEdit()
+      self.transferLandmarkDir.filters = ctk.ctkPathLineEdit.Dirs
+      self.transferLandmarkDir.setToolTip("Folder with one landmark file per specimen, with the same file name as its model.")
+      inputsLayout.addRow("Landmarks folder: ", self.transferLandmarkDir)
+      self.transferOutputDir = ctk.ctkPathLineEdit()
+      self.transferOutputDir.filters = ctk.ctkPathLineEdit.Dirs
+      self.transferOutputDir.setToolTip("Folder for the results. Must be different from the landmarks folder; the input files are never changed.")
+      inputsLayout.addRow("Output folder: ", self.transferOutputDir)
+      self.transferScanButton = qt.QPushButton("Find specimens")
+      self.transferScanButton.setToolTip("List the specimens that have both a model and a landmark file, with the status of any earlier results in the output folder.")
+      inputsLayout.addRow(self.transferScanButton)
+
+      specimensButton = ctk.ctkCollapsibleButton()
+      specimensButton.text = "Specimens"
+      transferTabLayout.addRow(specimensButton)
+      specimensLayout = qt.QVBoxLayout(specimensButton)
+      self.transferFlaggedOnlyCheckBox = qt.QCheckBox("Show only specimens that need attention")
+      specimensLayout.addWidget(self.transferFlaggedOnlyCheckBox)
+      self.transferTable = qt.QTableWidget(0, 4)
+      self.transferTable.setHorizontalHeaderLabels(["Specimen", "Status", "Reviewed", "Notes"])
+      self.transferTable.setSelectionBehavior(qt.QAbstractItemView.SelectRows)
+      self.transferTable.setSelectionMode(qt.QAbstractItemView.SingleSelection)
+      self.transferTable.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
+      self.transferTable.horizontalHeader().setStretchLastSection(True)
+      self.transferTable.setMinimumHeight(220)
+      specimensLayout.addWidget(self.transferTable)
+      reviewRow = qt.QHBoxLayout()
+      self.transferOpenButton = qt.QPushButton("Open selected")
+      self.transferOpenButton.setToolTip("Show the selected specimen with its patches. A specimen that was already processed comes back as it was saved.")
+      self.transferNextButton = qt.QPushButton("Next")
+      self.transferNextButton.setToolTip("Open the next specimen in the list.")
+      self.transferNextFlaggedButton = qt.QPushButton("Next needing attention")
+      self.transferNextFlaggedButton.setToolTip("Open the next specimen that is flagged or failed and has not been reviewed.")
+      self.transferSaveButton = qt.QPushButton("Save")
+      self.transferSaveButton.setToolTip("Save the merged landmarks of the open specimen, with any landmarks or midpoints you moved, and mark it reviewed.")
+      for button in (self.transferOpenButton, self.transferNextButton, self.transferNextFlaggedButton, self.transferSaveButton):
+        reviewRow.addWidget(button)
+      specimensLayout.addLayout(reviewRow)
+      batchRow = qt.QHBoxLayout()
+      self.transferRunAllButton = qt.QPushButton("Process all unprocessed")
+      self.transferRunAllButton.setToolTip("Apply the template to every specimen that has no result yet and save it, without stopping for review.")
+      self.transferStopButton = qt.QPushButton("Stop")
+      self.transferStopButton.enabled = False
+      batchRow.addWidget(self.transferRunAllButton)
+      batchRow.addWidget(self.transferStopButton)
+      specimensLayout.addLayout(batchRow)
+      self.transferStatusLabel = qt.QLabel("")
+      self.transferStatusLabel.setWordWrap(True)
+      specimensLayout.addWidget(self.transferStatusLabel)
+
+      self.transferSpecimens = {}
+      self.transferCurrent = None
+      self.transferNodes = []
+      self.transferDirty = False
+      self.transferStopRequested = False
+      self.transferOriginalLandmarks = None
+      self.transferScanButton.connect('clicked(bool)', self.onTransferScan)
+      self.transferFlaggedOnlyCheckBox.connect('toggled(bool)', self.refreshTransferTable)
+      self.transferOpenButton.connect('clicked(bool)', self.onTransferOpenSelected)
+      self.transferNextButton.connect('clicked(bool)', self.onTransferNext)
+      self.transferNextFlaggedButton.connect('clicked(bool)', self.onTransferNextFlagged)
+      self.transferSaveButton.connect('clicked(bool)', self.onTransferSave)
+      self.transferRunAllButton.connect('clicked(bool)', self.onTransferRunAll)
+      self.transferStopButton.connect('clicked(bool)', self.onTransferStop)
+      self.transferTable.connect('cellDoubleClicked(int,int)', self.onTransferOpenSelected)
+      self.updateTransferButtons()
+
+    def transferRecordPath(self, name):
+      return os.path.join(self.transferOutputDir.currentPath, name + ".transfer.json")
+
+    def transferMergedPath(self, name):
+      return os.path.join(self.transferOutputDir.currentPath, name + ".mrk.json")
+
+    def transferPathsProblem(self):
+      """A message if the template and folders are not usable, otherwise None."""
+      if not os.path.isfile(self.transferTemplatePath.currentPath):
+        return "Select a template file."
+      for label, path in (("models", self.transferModelDir.currentPath), ("landmarks", self.transferLandmarkDir.currentPath), ("output", self.transferOutputDir.currentPath)):
+        if not os.path.isdir(path):
+          return "Select the %s folder." % label
+      if os.path.realpath(self.transferOutputDir.currentPath) == os.path.realpath(self.transferLandmarkDir.currentPath):
+        return "The output folder must be different from the landmarks folder."
+      return None
+
+    def onTransferScan(self):
+      problem = self.transferPathsProblem()
+      if problem:
+        self.transferStatusLabel.text = problem
+        return
+      landmarkFiles = {}
+      for fileName in sorted(os.listdir(self.transferLandmarkDir.currentPath)):
+        for extension in self.TRANSFER_LANDMARK_EXTENSIONS:
+          if fileName.lower().endswith(extension):
+            landmarkFiles.setdefault(fileName[:-len(extension)], fileName)
+      specimens = {}
+      unmatched = 0
+      for fileName in sorted(os.listdir(self.transferModelDir.currentPath)):
+        base, extension = os.path.splitext(fileName)
+        if extension.lower() not in self.TRANSFER_MODEL_EXTENSIONS:
+          continue
+        if base not in landmarkFiles:
+          unmatched += 1
+          continue
+        specimen = {"model": os.path.join(self.transferModelDir.currentPath, fileName),
+                    "landmarks": os.path.join(self.transferLandmarkDir.currentPath, landmarkFiles[base]),
+                    "status": "not processed", "reviewed": False, "notes": ""}
+        record = self.readTransferRecord(base)
+        if record:
+          specimen.update({"status": record.get("status", "error"), "reviewed": bool(record.get("reviewed")), "notes": "; ".join(record.get("warnings", []))})
+        specimens[base] = specimen
+      self.transferSpecimens = specimens
+      self.refreshTransferTable()
+      self.transferStatusLabel.text = "%d specimens found%s." % (len(specimens), (" (%d models have no landmark file with the same name)" % unmatched) if unmatched else "")
+
+    def readTransferRecord(self, name):
+      path = self.transferRecordPath(name)
+      if not os.path.isfile(path):
+        return None
+      try:
+        with open(path) as recordFile:
+          return json.load(recordFile)
+      except Exception as e:
+        logging.warning(f"PlaceLandmarkGrid: could not read {path}: {e}")
+        return None
+
+    def transferVisibleNames(self):
+      names = list(self.transferSpecimens.keys())
+      if self.transferFlaggedOnlyCheckBox.checked:
+        names = [name for name in names if self.transferSpecimens[name]["status"] in ("flagged", "error")]
+      return names
+
+    def refreshTransferTable(self, *unused):
+      names = self.transferVisibleNames()
+      self.transferTable.setRowCount(len(names))
+      for row, name in enumerate(names):
+        specimen = self.transferSpecimens[name]
+        values = [name + ("  (open)" if name == self.transferCurrent else ""), specimen["status"], "yes" if specimen["reviewed"] else "", specimen["notes"]]
+        for column, value in enumerate(values):
+          item = qt.QTableWidgetItem(value)
+          if column == 1:
+            item.setForeground(qt.QBrush(qt.QColor(self.TRANSFER_COLORS.get(specimen["status"], "#000000"))))
+          item.setToolTip(value)
+          self.transferTable.setItem(row, column, item)
+        if name == self.transferCurrent:
+          self.transferTable.selectRow(row)
+      self.transferTable.resizeColumnToContents(0)
+      self.transferTable.resizeColumnToContents(1)
+      self.transferTable.resizeColumnToContents(2)
+      counts = {}
+      for specimen in self.transferSpecimens.values():
+        counts[specimen["status"]] = counts.get(specimen["status"], 0) + 1
+      reviewed = sum(1 for specimen in self.transferSpecimens.values() if specimen["reviewed"])
+      if self.transferSpecimens:
+        self.transferStatusLabel.text = ", ".join("%d %s" % (counts[status], status) for status in ("ok", "flagged", "error", "not processed") if status in counts) + "; %d reviewed" % reviewed
+      self.updateTransferButtons()
+
+    def updateTransferButtons(self):
+      hasSpecimens = bool(self.transferSpecimens)
+      self.transferOpenButton.enabled = hasSpecimens
+      self.transferNextButton.enabled = hasSpecimens
+      self.transferNextFlaggedButton.enabled = hasSpecimens
+      self.transferRunAllButton.enabled = hasSpecimens
+      self.transferSaveButton.enabled = self.transferCurrent is not None
+
+    def selectedTransferName(self):
+      row = self.transferTable.currentRow()
+      names = self.transferVisibleNames()
+      return names[row] if 0 <= row < len(names) else None
+
+    def onTransferOpenSelected(self, *unused):
+      name = self.selectedTransferName()
+      if name:
+        self.openTransferSpecimen(name)
+
+    def onTransferNext(self):
+      names = self.transferVisibleNames()
+      if not names:
+        return
+      index = names.index(self.transferCurrent) + 1 if self.transferCurrent in names else 0
+      if index >= len(names):
+        self.transferStatusLabel.text = "That was the last specimen in the list."
+        return
+      self.openTransferSpecimen(names[index])
+
+    def onTransferNextFlagged(self):
+      names = list(self.transferSpecimens.keys())
+      start = names.index(self.transferCurrent) + 1 if self.transferCurrent in names else 0
+      for name in names[start:] + names[:start]:
+        specimen = self.transferSpecimens[name]
+        if specimen["status"] in ("flagged", "error") and not specimen["reviewed"] and name != self.transferCurrent:
+          self.openTransferSpecimen(name)
+          return
+      self.transferStatusLabel.text = "No more specimens need attention."
+
+    def confirmLeaveTransferSpecimen(self):
+      """Ask what to do with unsaved changes of the open specimen. False if the user cancels."""
+      if self.transferCurrent is None or not self.transferDirty:
+        return True
+      answer = qt.QMessageBox.question(slicer.util.mainWindow(), "Unsaved changes",
+        "%s has changes that are not saved. Save them?" % self.transferCurrent,
+        qt.QMessageBox.Save | qt.QMessageBox.Discard | qt.QMessageBox.Cancel)
+      if answer == qt.QMessageBox.Cancel:
+        return False
+      if answer == qt.QMessageBox.Save:
+        self.saveTransferSpecimen(reviewed=True)
+      return True
+
+    def removeAllPatches(self):
+      """Remove every patch and its helper nodes from the scene and reset the patch list."""
+      patches = list(self.patchList)
+      self.updatingGUI = True
+      self.patchList = []
+      while self.gridSelector.count > 1:
+        self.gridSelector.removeItem(1)
+      self.gridSelector.setCurrentIndex(0)
+      self.patchCounter = -1
+      self.patch = None
+      self.removeLandmarkObservers()
+      shNode = slicer.mrmlScene.GetSubjectHierarchyNode()
+      for patch in patches:
+        nodes = [patch.cornerPoint0, patch.cornerPoint1, patch.cornerPoint2, patch.cornerPoint3,
+                 patch.midPoint0, patch.midPoint1, patch.midPoint2, patch.midPoint3,
+                 patch.gridLine0, patch.gridLine1, patch.gridLine2, patch.gridLine3, getattr(patch, "outlineCurve", None)]
+        if patch.hasGrid:
+          nodes += [patch.gridNode, patch.gridModel]
+        for node in nodes:
+          if node is not None and node.GetScene() is not None:
+            slicer.mrmlScene.RemoveNode(node)
+        patch.removeSurfaceNodes()
+        shNode.RemoveItem(patch.folder)
+      self.updatingGUI = False
+      self.updateMidPointStatus()
+      self.patchCheckLabel.text = ""
+
+    def closeTransferSpecimen(self):
+      self.removeAllPatches()
+      for node in self.transferNodes:
+        if node is not None and node.GetScene() is not None:
+          slicer.mrmlScene.RemoveNode(node)
+      self.transferNodes = []
+      self.transferCurrent = None
+      self.transferDirty = False
+      self.transferOriginalLandmarks = None
+
+    def applyTemplate(self, data, landmarkNode):
+      """
+      Build the patches of a template on the selected model and the given landmark list.
+      Returns a message if it could not be done, otherwise None.
+      """
+      for key in ("number_of_landmarks", "properties", "patches"):
+        if key not in data:
+          return "the template file has no '%s' entry" % key
+      if landmarkNode.GetNumberOfControlPoints() != data["number_of_landmarks"]:
+        return "the template expects %d landmarks, this specimen has %d" % (data["number_of_landmarks"], landmarkNode.GetNumberOfControlPoints())
+      properties = data["properties"]
+      for slider, key in ((self.projectionDistanceSlider, "projection_factor"), (self.relaxationSlider, "relaxation_factor"), (self.iterationsSlider, "grid_smoothing_iterations")):
+        wasBlocked = slider.blockSignals(True)  # set the value without rebuilding a patch
+        slider.value = properties[key]
+        slider.blockSignals(wasBlocked)
+      for patchData in data["patches"]:
+        wasBlocked = self.sampleRate.blockSignals(True)
+        self.sampleRate.value = patchData.get("grid_resolution", 5)
+        self.sampleRate.blockSignals(wasBlocked)
+        patchNumber = len(self.patchList)
+        self.onCreateGridFromPointsButton()
+        self.logic.addLandmarksFromTemplateToGrid(patchData["associated_landmark_indexes"], landmarkNode)
+        slicer.app.processEvents()
+        if len(self.patchList) != patchNumber + 1:
+          return "patch %d of the template could not be built" % (patchNumber + 1)
+      return None
+
+    def openTransferSpecimen(self, name, ask=True):
+      """
+      Show a specimen with its patches. A processed specimen comes back as it was saved: with the landmark
+      positions and the edge midpoints stored in its record. Returns (status, notes).
+      """
+      problem = self.transferPathsProblem()
+      if problem:
+        self.transferStatusLabel.text = problem
+        return None
+      if ask and not self.confirmLeaveTransferSpecimen():
+        return None
+      qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+      try:
+        self.closeTransferSpecimen()
+        specimen = self.transferSpecimens[name]
+        with open(self.transferTemplatePath.currentPath) as templateFile:
+          template = json.load(templateFile)
+        modelNode = slicer.util.loadModel(specimen["model"])
+        landmarkNode = slicer.util.loadMarkups(specimen["landmarks"])
+        self.transferNodes = [modelNode, landmarkNode]
+        self.transferCurrent = name
+        self.transferOriginalLandmarks = slicer.util.arrayFromMarkupsControlPoints(landmarkNode).copy()
+        record = self.readTransferRecord(name)
+        if record and len(record.get("landmarks", [])) == landmarkNode.GetNumberOfControlPoints():
+          wasModifying = landmarkNode.StartModify()
+          for i, position in enumerate(record["landmarks"]):
+            landmarkNode.SetNthControlPointPosition(i, position)
+          landmarkNode.EndModify(wasModifying)
+        landmarkNode.SetLocked(False)
+        for i in range(landmarkNode.GetNumberOfControlPoints()):
+          landmarkNode.SetNthControlPointLocked(i, False)
+        self.modelSelector.setCurrentNode(modelNode)
+        self.fiducialSelector.setCurrentNode(landmarkNode)
+        notes = []
+        status = "ok"
+        error = self.applyTemplate(template, landmarkNode)
+        if error:
+          status = "error"
+          notes = [error]
+        else:
+          if record and record.get("midpoints"):
+            moved = []
+            for entry in record["midpoints"]:
+              if entry["patch"] < len(self.patchList):
+                patch = self.patchList[entry["patch"]]
+                (patch.midPoint0, patch.midPoint1, patch.midPoint2, patch.midPoint3)[entry["edge"]].SetNthControlPointPosition(0, entry["position"])
+                patch.midPointEdited[entry["edge"]] = True
+                if patch not in moved:
+                  moved.append(patch)
+            self.rebuildPatches(moved)
+            self.updateMidPointStatus()
+          notes = self.updatePatchChecks()
+          if notes:
+            status = "flagged"
+        self.transferDirty = False
+        slicer.util.resetThreeDViews()
+      except Exception as e:
+        import traceback
+        logging.error(f"PlaceLandmarkGrid: could not open {name}: {traceback.format_exc()}")
+        status = "error"
+        notes = [str(e)]
+      finally:
+        qt.QApplication.restoreOverrideCursor()
+      self.transferOpenStatus = (status, notes)
+      self.refreshTransferTable()
+      self.transferStatusLabel.text = "{}: {}".format(name, "; ".join(notes) if notes else "no problems found")
+      return status, notes
+
+    def onTransferSave(self):
+      self.saveTransferSpecimen(reviewed=True)
+
+    def saveTransferSpecimen(self, reviewed):
+      """Write the merged landmarks and the record of the open specimen, and update the report."""
+      name = self.transferCurrent
+      if name is None:
+        return False
+      landmarkNode = self.transferNodes[1]
+      status, notes = "ok", []
+      fixedNumber = semiNumber = 0
+      try:
+        if self.transferOpenStatus[0] == "error":
+          raise ValueError("; ".join(self.transferOpenStatus[1]))
+        notes = self.updatePatchChecks()
+        if notes:
+          status = "flagged"
+        logic = PlaceLandmarkGridLogic()
+        if any(getattr(patch, "landmarkNode", None) is None for patch in self.patchList) or not self.patchList:
+          raise ValueError("a patch is not tied to the landmarks")
+        mergedNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+        try:
+          logic.mergeLinkedPatches(self.patchList, landmarkNode, mergedNode)
+          fixedNumber = landmarkNode.GetNumberOfControlPoints()
+          semiNumber = mergedNode.GetNumberOfControlPoints() - fixedNumber
+          if not slicer.util.saveNode(mergedNode, self.transferMergedPath(name)):
+            raise ValueError("could not write %s" % self.transferMergedPath(name))
+        finally:
+          slicer.mrmlScene.RemoveNode(mergedNode)
+      except Exception as e:
+        status, notes = "error", [str(e)]
+      landmarks = slicer.util.arrayFromMarkupsControlPoints(landmarkNode)
+      movedLandmarks = [int(i) for i in np.where(np.linalg.norm(landmarks - self.transferOriginalLandmarks, axis=1) > 1e-6)[0]]
+      midpoints = []
+      for patchIndex, patch in enumerate(self.patchList):
+        for edge, midNode in enumerate((patch.midPoint0, patch.midPoint1, patch.midPoint2, patch.midPoint3)):
+          if patch.midPointEdited[edge]:
+            midpoints.append({"patch": patchIndex, "edge": edge, "position": list(midNode.GetNthControlPointPosition(0))})
+      record = {"specimen": name, "status": status, "reviewed": bool(reviewed), "warnings": notes,
+                "fixed_landmarks": fixedNumber, "semi_landmarks": semiNumber,
+                "template": os.path.basename(self.transferTemplatePath.currentPath),
+                "moved_landmark_indexes": movedLandmarks, "landmarks": landmarks.tolist(), "midpoints": midpoints,
+                "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+      with open(self.transferRecordPath(name), "w") as recordFile:
+        json.dump(record, recordFile, indent=1)
+      self.transferSpecimens[name].update({"status": status, "reviewed": bool(reviewed), "notes": "; ".join(notes)})
+      self.transferDirty = False
+      self.writeTransferReport()
+      self.refreshTransferTable()
+      self.transferStatusLabel.text = f"{name} saved ({status})."
+      return status != "error"
+
+    def writeTransferReport(self):
+      """One line per specimen in transfer_report.csv in the output folder."""
+      import csv
+      with open(os.path.join(self.transferOutputDir.currentPath, "transfer_report.csv"), "w", newline="") as reportFile:
+        writer = csv.writer(reportFile)
+        writer.writerow(["specimen", "status", "reviewed", "fixed_landmarks", "semi_landmarks", "moved_landmarks", "edited_midpoints", "notes", "saved"])
+        for name in self.transferSpecimens:
+          record = self.readTransferRecord(name)
+          if record is None:
+            writer.writerow([name, "not processed", "", "", "", "", "", "", ""])
+          else:
+            writer.writerow([name, record.get("status", ""), "yes" if record.get("reviewed") else "no", record.get("fixed_landmarks", ""), record.get("semi_landmarks", ""),
+                             len(record.get("moved_landmark_indexes", [])), len(record.get("midpoints", [])), "; ".join(record.get("warnings", [])), record.get("saved", "")])
+
+    def onTransferStop(self):
+      self.transferStopRequested = True
+
+    def onTransferRunAll(self):
+      """Apply the template to every specimen without a result and save it, without stopping for review."""
+      if not self.confirmLeaveTransferSpecimen():
+        return
+      names = [name for name, specimen in self.transferSpecimens.items() if specimen["status"] == "not processed"]
+      self.transferStopRequested = False
+      self.transferStopButton.enabled = True
+      self.transferRunAllButton.enabled = False
+      done = 0
+      try:
+        for name in names:
+          if self.transferStopRequested:
+            break
+          self.openTransferSpecimen(name, ask=False)
+          self.saveTransferSpecimen(reviewed=False)
+          done += 1
+          self.transferStatusLabel.text = "Processed %d of %d (%s)." % (done, len(names), name)
+          slicer.app.processEvents()
+        self.closeTransferSpecimen()
+      finally:
+        self.transferStopButton.enabled = False
+        self.refreshTransferTable()
+      flagged = sum(1 for specimen in self.transferSpecimens.values() if specimen["status"] in ("flagged", "error") and not specimen["reviewed"])
+      self.transferStatusLabel.text = "Processed %d of %d specimens%s. %d need attention." % (done, len(names), " (stopped)" if self.transferStopRequested else "", flagged)
+
     def updateCurrentPatch(self, newPatch):
-      self.patch.setLockPatch(True)
+      if self.patch is not None:
+        self.patch.setLockPatch(True)
       self.patch = newPatch
       self.patch.setLockPatch(False)
       self.sampleRate.value = self.patch.resolution
@@ -887,6 +1354,10 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.updateMidPointStatus()
       self.patchCheckLabel.text = ""
       _meshCache.clear()
+      self.transferCurrent = None
+      self.transferNodes = []
+      self.transferDirty = False
+      self.refreshTransferTable()
 
       # Reset counter
       self.patchCounter = -1
