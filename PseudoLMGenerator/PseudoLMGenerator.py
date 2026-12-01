@@ -53,7 +53,7 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     """
   def onSelect(self):
     self.getPointNumberButton.enabled = bool ( self.modelSelector.currentNode() )
-    self.projectionFactor.enabled = True
+    self.onToggleModel()
 
   def setup(self):
     ScriptedLoadableModuleWidget.setup(self)
@@ -110,9 +110,13 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.OriginalType.setChecked(True)
     self.EllipseType=qt.QRadioButton()
     self.SphereType=qt.QRadioButton()
+    self.ExternalShellType=qt.QRadioButton()
+    self.ExternalShellType.setToolTip("Place evenly spaced points on the external surface only, with no two points closer than the spacing tolerance. "
+                                      "Internal surfaces are excluded automatically, and no projection step is needed.")
     templateFormLayout.addRow("Original Geometry", self.OriginalType)
     templateFormLayout.addRow("Ellipse", self.EllipseType)
     templateFormLayout.addRow("Sphere", self.SphereType)
+    templateFormLayout.addRow("External shell (Poisson-disk)", self.ExternalShellType)
 
     #
     # Symmetrize the template
@@ -145,6 +149,20 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.projectionFactor.value = 10
     self.projectionFactor.setToolTip("Set maximum projection as a percentage of the image diagonal")
     templateFormLayout.addRow("Maximum projection factor : ", self.projectionFactor)
+
+    #
+    # Set minimum openness (external shell only)
+    #
+    self.minimumOpenness = ctk.ctkSliderWidget()
+    self.minimumOpenness.enabled = False
+    self.minimumOpenness.singleStep = 1
+    self.minimumOpenness.minimum = 0
+    self.minimumOpenness.maximum = 20
+    self.minimumOpenness.value = 3
+    self.minimumOpenness.setToolTip("External shell only: keep surface that can be seen from at least this percentage of directions around the model. "
+                                    "Higher values drop surfaces seen only deep through openings, such as the inside of foramina or the endocranium through the foramen magnum. "
+                                    "0 keeps every surface that can be seen from outside.")
+    templateFormLayout.addRow("Minimum openness (%) : ", self.minimumOpenness)
 
     #
     # Run Area
@@ -199,7 +217,12 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
 
     # connections
     self.modelSelector.connect('currentNodeChanged(vtkMRMLNode*)', self.onSelect)
-    self.OriginalType.connect('toggled(bool)', self.onToggleModel)
+    for templateTypeButton in [self.OriginalType, self.EllipseType, self.SphereType, self.ExternalShellType]:
+      templateTypeButton.connect('toggled(bool)', self.onToggleModel)
+    # the surface visibility is slow to compute and independent of the spacing
+    # and minimum openness, so it is kept for reuse while those are tuned
+    self.surfaceVisibility = None
+    self.surfaceVisibilityKey = None
     self.getPointNumberButton.connect('clicked(bool)', self.onGetPointNumberButton)
     self.applySphereButton.connect('clicked(bool)', self.onApplySphereButton)
     self.projectPointsButton.connect('clicked(bool)', self.onProjectPointsButton)
@@ -212,7 +235,37 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     pass
 
   def onToggleModel(self):
-    self.scaleFactor.enabled = bool(self.OriginalType.isChecked()) is False
+    isExternalShell = self.ExternalShellType.isChecked()
+    self.scaleFactor.enabled = not (self.OriginalType.isChecked() or isExternalShell)
+    # the external shell places points directly on the surface; nothing is projected
+    self.projectionFactor.enabled = bool(self.modelSelector.currentNode()) and not isExternalShell
+    self.minimumOpenness.enabled = isExternalShell
+    # a template made for another model or geometry option cannot be carried
+    # into the later steps, so the workflow restarts at "Get subsample number"
+    self.applySphereButton.enabled = False
+    self.projectPointsButton.enabled = False
+    self.cleanButton.enabled = False
+
+  def getSurfaceVisibility(self, modelNode):
+    # Compute the surface visibility of the model, or reuse the one computed for
+    # the same, unmodified model.
+    polyData = modelNode.GetPolyData()
+    key = (modelNode.GetID(), polyData.GetMTime() if polyData else None)
+    if self.surfaceVisibility is not None and self.surfaceVisibilityKey == key:
+      return self.surfaceVisibility
+    progressDialog = slicer.util.createProgressDialog(labelText="Finding the external surface of the model...", windowTitle="External shell", maximum=100)
+    def updateProgress(done, total):
+      progressDialog.setValue(int(100 * done / total))
+      slicer.app.processEvents()
+      if progressDialog.wasCanceled:
+        raise RuntimeError("Finding the external surface was cancelled.")
+    try:
+      visibility = PseudoLMGeneratorLogic().computeSurfaceVisibility(modelNode, progressCallback=updateProgress)
+    finally:
+      progressDialog.close()
+    self.surfaceVisibility = visibility
+    self.surfaceVisibilityKey = key
+    return visibility
 
   def onGetPointNumberButton(self):
     logic = PseudoLMGeneratorLogic()
@@ -222,6 +275,18 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
       template = logic.generateEllipseTemplate(self.modelSelector.currentNode(), spacingPercentage, scaleFactor)
     elif self.SphereType.isChecked():
       template = logic.generateSphereTemplate(self.modelSelector.currentNode(), spacingPercentage, scaleFactor)
+    elif self.ExternalShellType.isChecked():
+      try:
+        visibility = self.getSurfaceVisibility(self.modelSelector.currentNode())
+        shell = logic.extractExternalShell(visibility, self.minimumOpenness.value/100)
+        self.externalShellPoints = logic.sampleExternalShell(shell, spacingPercentage)
+      except Exception as e:
+        slicer.util.errorDisplay(f"Could not sample the external shell: {e}")
+        return
+      self.templatePolyData = shell['polyData']
+      self.subsampleInfo.insertPlainText(f'The external shell ({100 * shell["externalAreaFraction"]:.0f}% of the surface area) holds {len(self.externalShellPoints)} evenly spaced points. This is the final number of semi-landmarks. \n')
+      self.applySphereButton.enabled = True
+      return
     else:
       template = logic.generateOriginalGeometryTemplate(self.modelSelector.currentNode(), spacingPercentage)
 
@@ -234,6 +299,17 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
 
   def onApplySphereButton(self):
     logic = PseudoLMGeneratorLogic()
+    if self.ExternalShellType.isChecked():
+      # show the external shell itself so it can be checked before placing points
+      shellCopy = vtk.vtkPolyData()
+      shellCopy.DeepCopy(self.templatePolyData)
+      self.templateNode = logic.addTemplateToScene(shellCopy)
+      self.templateNode.SetName(slicer.mrmlScene.GenerateUniqueName("externalShell"))
+      self.templateNode.GetDisplayNode().SetRepresentation(slicer.vtkMRMLDisplayNode.SurfaceRepresentation)
+      # the points already lie on the surface: skip the projection step
+      self.cleanButton.enabled = True
+      return
+
     # set up MRML node for sphere polyData and visualize
     self.templateNode = logic.addTemplateToScene(self.templatePolyData)
 
@@ -265,7 +341,13 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
   def onCleanButton(self):
     logic = PseudoLMGeneratorLogic()
     spacingPercentage = self.spacingTolerance.value/100
-    self.sphericalSemiLandmarks = logic.runCleaningFast(self.projectedLM, self.templateNode, spacingPercentage)
+    if self.ExternalShellType.isChecked():
+      # the Poisson-disk points already satisfy the spacing; no filtering needed
+      self.sphericalSemiLandmarks = logic.addLandmarksFromArray(self.externalShellPoints)
+      self.templateNode.SetDisplayVisibility(False)
+    else:
+      self.sphericalSemiLandmarks = logic.runCleaningFast(self.projectedLM, self.templateNode, spacingPercentage)
+      self.projectedLM.SetDisplayVisibility(False)
 
     # update visualization
     for i in range(self.sphericalSemiLandmarks.GetNumberOfControlPoints()):
@@ -276,7 +358,6 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     purple=[1,0,1]
     self.sphericalSemiLandmarks.GetDisplayNode().SetSelectedColor(green)
     self.sphericalSemiLandmarks.GetDisplayNode().SetColor(purple)
-    self.projectedLM.SetDisplayVisibility(False)
 
     #confirm number of cleaned points is in the expected range
     self.subsampleInfo.insertPlainText(f'After filtering there are {self.sphericalSemiLandmarks.GetNumberOfControlPoints()} semi-landmark points. \n')
@@ -669,6 +750,263 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     sphereNode.GetDisplayNode().SetColor(0,0,1)
     return sphereNode
 
+  #
+  # External shell (Poisson-disk) template
+  #
+  # Two stages, using only VTK and scipy from Slicer's bundled stack:
+  #  1. The external shell is the set of triangles that can be seen from
+  #     outside. The mesh is rendered off-screen from many directions spread
+  #     evenly around it, and vtkHardwareSelector records which triangles cover
+  #     at least one pixel in each view. This is an exact depth-buffer test, so
+  #     it needs neither a watertight mesh nor consistent normals and works on
+  #     raw segmentation output. The fraction of directions a triangle is seen
+  #     from is its "openness": open outer surface is seen from a wide range of
+  #     directions, while surface glimpsed deep through an opening (inside a
+  #     foramen, or the endocranium through the foramen magnum) is seen from
+  #     only a few. A minimum openness drops such recesses.
+  #  2. Points are placed on the external triangles only, by Poisson-disk
+  #     sampling (vtkPoissonDiskSampler) of a dense area-uniform sample of them.
+  #     Every output point lies exactly on the mesh surface, and no two points
+  #     are closer than the requested spacing.
+  # The rendering is the slow part and does not depend on the spacing or the
+  # minimum openness, so computeSurfaceVisibility is run once per model and its
+  # result reused while those are tuned.
+  #
+
+  def _triangulate(self, polyData):
+    # Triangulated copy of the surface plus its vertices (Nx3), triangles (Mx3)
+    # and triangle areas. Triangle i is cell i of the returned polydata.
+    from vtk.util import numpy_support
+    triangulator = vtk.vtkTriangleFilter()
+    triangulator.SetInputData(polyData)
+    triangulator.PassVertsOff()
+    triangulator.PassLinesOff()
+    triangulator.Update()
+    surface = triangulator.GetOutput()
+    if surface.GetNumberOfPolys() == 0:
+      raise ValueError("The model has no surface triangles.")
+    vertices = numpy_support.vtk_to_numpy(surface.GetPoints().GetData()).astype(np.float64)
+    triangles = numpy_support.vtk_to_numpy(surface.GetPolys().GetConnectivityArray()).astype(np.int64).reshape(-1, 3)
+    edge1 = vertices[triangles[:, 1]] - vertices[triangles[:, 0]]
+    edge2 = vertices[triangles[:, 2]] - vertices[triangles[:, 0]]
+    areas = 0.5 * np.linalg.norm(np.cross(edge1, edge2), axis=1)
+    areas[~np.isfinite(areas)] = 0.0
+    return surface, vertices, triangles, areas
+
+  def _sampleTriangles(self, vertices, triangles, areas, count, generator):
+    # Area-uniform random points on the given triangles. Returns the points and
+    # the index of the triangle each point lies on.
+    cumulativeArea = np.cumsum(areas)
+    triangleIds = np.searchsorted(cumulativeArea, generator.random(count) * cumulativeArea[-1], side='right')
+    triangleIds = np.minimum(triangleIds, len(areas) - 1)
+    r1 = np.sqrt(generator.random(count))[:, None]
+    r2 = generator.random(count)[:, None]
+    corners = triangles[triangleIds]
+    points = (1.0 - r1) * vertices[corners[:, 0]] + r1 * (1.0 - r2) * vertices[corners[:, 1]] + r1 * r2 * vertices[corners[:, 2]]
+    return points, triangleIds
+
+  def _sphereDirections(self, count):
+    # Evenly spread unit vectors (Fibonacci sphere).
+    indices = np.arange(count) + 0.5
+    polar = np.arccos(1.0 - 2.0 * indices / count)
+    azimuth = np.pi * (1.0 + 5.0 ** 0.5) * indices
+    return np.column_stack([np.cos(azimuth) * np.sin(polar), np.sin(azimuth) * np.sin(polar), np.cos(polar)])
+
+  def _countTriangleViews(self, surface, viewCount, renderSize, progressCallback=None):
+    # For each triangle, the number of views in which it covers at least one
+    # pixel when the surface is rendered (parallel projection, depth tested)
+    # from viewCount directions spread evenly around it.
+    from vtk.util import numpy_support
+    viewCounts = np.zeros(surface.GetNumberOfCells(), dtype=np.int32)
+    bounds = np.array(surface.GetBounds()).reshape(3, 2)
+    center = bounds.mean(axis=1)
+    radius = 0.5 * np.linalg.norm(bounds[:, 1] - bounds[:, 0])
+
+    renderWindow = vtk.vtkRenderWindow()
+    renderWindow.SetOffScreenRendering(1)
+    renderWindow.SetSize(renderSize, renderSize)
+    renderer = vtk.vtkRenderer()
+    renderWindow.AddRenderer(renderer)
+    mapper = vtk.vtkPolyDataMapper()
+    mapper.SetInputData(surface)
+    mapper.ScalarVisibilityOff()
+    actor = vtk.vtkActor()
+    actor.SetMapper(mapper)
+    renderer.AddActor(actor)
+    camera = renderer.GetActiveCamera()
+    camera.ParallelProjectionOn()
+    camera.SetParallelScale(1.02 * radius)
+    selector = vtk.vtkHardwareSelector()
+    selector.SetRenderer(renderer)
+    selector.SetFieldAssociation(vtk.vtkDataObject.FIELD_ASSOCIATION_CELLS)
+    # Note: do not call renderWindow.Finalize(); on macOS that leaves Slicer to
+    # crash at exit. The window is released normally when it goes out of scope.
+    for viewIndex, direction in enumerate(self._sphereDirections(viewCount)):
+      viewUp = np.cross(direction, [0.0, 0.0, 1.0])
+      if np.linalg.norm(viewUp) < 0.1:
+        viewUp = np.cross(direction, [0.0, 1.0, 0.0])
+      camera.SetFocalPoint(*center)
+      camera.SetPosition(*(center + 3.0 * radius * direction))
+      camera.SetViewUp(*viewUp)
+      renderer.ResetCameraClippingRange()
+      renderWindow.Render()  # the selector needs a rendered frame
+      selector.SetArea(0, 0, renderSize - 1, renderSize - 1)
+      selection = selector.Select()
+      for nodeIndex in range(selection.GetNumberOfNodes()):
+        cellIds = selection.GetNode(nodeIndex).GetSelectionList()
+        if cellIds is not None and cellIds.GetNumberOfTuples() > 0:
+          viewCounts[numpy_support.vtk_to_numpy(cellIds)] += 1
+      if progressCallback:
+        progressCallback(viewIndex + 1, viewCount)
+    pixelSize = 2.0 * 1.02 * radius / renderSize
+    return viewCounts, pixelSize
+
+  def computeSurfaceVisibility(self, modelNode, viewCount=162, renderSize=1024, progressCallback=None):
+    """Measure how open to the outside each triangle of a model's surface is.
+
+    Returns a dict with the surface vertices, triangles and areas, the openness
+    of each triangle (fraction of viewCount directions it is seen from, 0 if it
+    cannot be seen from outside) and the model diagonal length. This is the slow
+    step; pass the result to extractExternalShell. progressCallback(done, total),
+    if given, is called after each rendered view.
+    """
+    from scipy.spatial import cKDTree
+    polyData = modelNode.GetPolyData()
+    if polyData is None or polyData.GetNumberOfPoints() == 0:
+      raise ValueError("The model has no geometry.")
+    surface, vertices, triangles, areas = self._triangulate(polyData)
+    viewCounts, pixelSize = self._countTriangleViews(surface, viewCount, renderSize, progressCallback)
+    viewFraction = viewCounts / float(viewCount)
+    seen = viewCounts > 0
+    openness = np.zeros(len(triangles))
+    if seen.any():
+      centroids = vertices[triangles].mean(axis=1)
+      # A visible triangle smaller than a pixel can be missed in every view, so
+      # an unseen triangle within 1.5 pixels of a seen one is treated as seen.
+      reachable = seen.copy()
+      unseen = np.flatnonzero(~seen)
+      if len(unseen):
+        distances, _ = cKDTree(centroids[seen]).query(centroids[unseen], distance_upper_bound=1.5 * pixelSize)
+        reachable[unseen[np.isfinite(distances)]] = True
+      # Small triangles also win pixels in fewer views than their neighbors,
+      # which makes the raw view fraction noisy on dense meshes. Openness is
+      # therefore the area-weighted mean view fraction of the seen triangles in
+      # a neighborhood of about +/-0.7% of the model size, computed on a voxel
+      # grid of 1/150 of the diagonal.
+      from scipy.ndimage import uniform_filter
+      voxelSize = polyData.GetLength() / 150.0
+      origin = vertices.min(axis=0)
+      voxel = np.floor((centroids - origin) / voxelSize).astype(np.int64)
+      gridShape = tuple(voxel.max(axis=0) + 1)
+      flatVoxel = np.ravel_multi_index(voxel.T, gridShape)
+      weights = np.where(seen, areas, 0.0)
+      weightGrid = np.bincount(flatVoxel, weights=weights, minlength=int(np.prod(gridShape))).reshape(gridShape)
+      valueGrid = np.bincount(flatVoxel, weights=weights * viewFraction, minlength=int(np.prod(gridShape))).reshape(gridShape)
+      weightGrid = uniform_filter(weightGrid, size=3, mode='constant')
+      valueGrid = uniform_filter(valueGrid, size=3, mode='constant')
+      smoothed = valueGrid.ravel()[flatVoxel] / np.maximum(weightGrid.ravel()[flatVoxel], 1e-300)
+      openness = np.where(reachable, smoothed, 0.0)
+    return {
+      'vertices': vertices,
+      'triangles': triangles,
+      'areas': areas,
+      'openness': openness,
+      'diagonalLength': polyData.GetLength(),
+    }
+
+  def extractExternalShell(self, visibility, minimumOpenness=0.03):
+    """Select the external shell from computeSurfaceVisibility.
+
+    Keeps the triangles that can be seen from outside from at least the
+    minimumOpenness fraction of directions (0 keeps everything visible from
+    outside). Returns a dict with the vertices, external triangles and their
+    areas, the shell as a vtkPolyData, the model diagonal length and the
+    fraction of the surface area that is external.
+    """
+    from vtk.util import numpy_support
+    areas = visibility['areas']
+    isExternal = (visibility['openness'] > 0) & (visibility['openness'] >= minimumOpenness) & (areas > 0)
+    externalTriangles = visibility['triangles'][isExternal]
+    externalAreas = areas[isExternal]
+    if len(externalTriangles) == 0:
+      raise RuntimeError("No external surface was found on the model. Try a lower minimum openness.")
+
+    shellPolyData = vtk.vtkPolyData()
+    shellPoints = vtk.vtkPoints()
+    shellPoints.SetData(numpy_support.numpy_to_vtk(np.ascontiguousarray(visibility['vertices']), deep=True))
+    shellPolyData.SetPoints(shellPoints)
+    cells = vtk.vtkCellArray()
+    cells.SetData(numpy_support.numpy_to_vtkIdTypeArray(np.arange(0, 3 * len(externalTriangles) + 1, 3, dtype=np.int64), deep=True),
+                  numpy_support.numpy_to_vtkIdTypeArray(np.ascontiguousarray(externalTriangles.ravel(), dtype=np.int64), deep=True))
+    shellPolyData.SetPolys(cells)
+    cleaner = vtk.vtkCleanPolyData()  # drop the vertices of internal triangles
+    cleaner.SetInputData(shellPolyData)
+    cleaner.PointMergingOff()
+    cleaner.Update()
+
+    externalFraction = float(externalAreas.sum() / areas.sum())
+    logging.info("PseudoLMGenerator: external shell is %.1f%% of the surface area (%d of %d triangles)"
+                 % (100.0 * externalFraction, len(externalTriangles), len(visibility['triangles'])))
+    return {
+      'vertices': visibility['vertices'],
+      'triangles': externalTriangles,
+      'areas': externalAreas,
+      'polyData': cleaner.GetOutput(),
+      'diagonalLength': visibility['diagonalLength'],
+      'externalAreaFraction': externalFraction,
+    }
+
+  def sampleExternalShell(self, shell, spacingPercentage, oversampling=25, maxCandidates=3000000):
+    """Poisson-disk sample the external shell from extractExternalShell.
+
+    No two returned points are closer than spacingPercentage times the model
+    diagonal. Returns an Nx3 numpy array of points on the surface.
+    """
+    from vtk.util import numpy_support
+    radius = spacingPercentage * shell['diagonalLength']
+    if not radius > 0:
+      raise ValueError("Spacing tolerance must be greater than zero.")
+    # A maximal Poisson-disk set of radius r covers about 0.7 * area / r^2 points;
+    # the candidates are a dense multiple of that so the result is not limited by
+    # the candidate density.
+    expectedCount = 0.7 * shell['areas'].sum() / radius ** 2
+    candidateCount = int(min(max(oversampling * expectedCount, 20000), maxCandidates))
+    if candidateCount == maxCandidates:
+      logging.warning("PseudoLMGenerator: spacing is small for this model; spacing evenness may degrade")
+    generator = np.random.default_rng(0)
+    candidates, _ = self._sampleTriangles(shell['vertices'], shell['triangles'], shell['areas'], candidateCount, generator)
+
+    candidatePolyData = vtk.vtkPolyData()
+    candidatePoints = vtk.vtkPoints()
+    candidatePoints.SetData(numpy_support.numpy_to_vtk(np.ascontiguousarray(candidates), deep=True))
+    candidatePolyData.SetPoints(candidatePoints)
+    sampler = vtk.vtkPoissonDiskSampler()
+    sampler.SetInputData(candidatePolyData)
+    sampler.SetRadius(radius)
+    sampler.Update()
+    return numpy_support.vtk_to_numpy(sampler.GetOutput().GetPoints().GetData()).astype(np.float64)
+
+  def generateExternalShellLandmarks(self, modelNode, spacingPercentage, minimumOpenness=0.03, visibility=None):
+    """Place evenly spaced pseudo-landmarks on the external shell of a model.
+
+    Convenience wrapper for scripting: computes the surface visibility (unless
+    it is given) and returns a markups node of semi-landmarks.
+    """
+    if visibility is None:
+      visibility = self.computeSurfaceVisibility(modelNode)
+    shell = self.extractExternalShell(visibility, minimumOpenness)
+    points = self.sampleExternalShell(shell, spacingPercentage)
+    return self.addLandmarksFromArray(points)
+
+  def addLandmarksFromArray(self, pointsArray):
+    # Create the "PseudoLandmarks" semi-landmark node from an Nx3 array.
+    landmarkNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsFiducialNode', slicer.mrmlScene.GenerateUniqueName("PseudoLandmarks"))
+    landmarkNode.CreateDefaultDisplayNodes()
+    if len(pointsArray):
+      slicer.util.updateMarkupsControlPointsFromArray(landmarkNode, np.ascontiguousarray(pointsArray, dtype=np.float64))
+    self.setAllLandmarksType(landmarkNode, True)
+    return landmarkNode
+
   def generateOriginalGeometryTemplate(self, model, spacingPercentage):
     points=model.GetPolyData()
     cleanFilter=vtk.vtkCleanPolyData()
@@ -790,50 +1128,45 @@ class PseudoLMGeneratorTest(ScriptedLoadableModuleTest):
     """Run as few or as many tests as needed here.
       """
     self.setUp()
-    self.test_PseudoLMGenerator1()
+    self.test_ExternalShell()
 
-  def test_PseudoLMGenerator1(self):
-    """ Ideally you should have several levels of tests.  At the lowest level
-    tests should exercise the functionality of the logic with different inputs
-    (both valid and invalid).  At higher levels your tests should emulate the
-    way the user would interact with your code and confirm that it still works
-    the way you intended.
-    One of the most important features of the tests is that it should alert other
-    developers when their changes will have an impact on the behavior of your
-    module.  For example, if a developer removes a feature that you depend on,
-    your test should break so they know that the feature is needed.
+  def test_ExternalShell(self):
+    """External shell (Poisson-disk) sampling on a sphere that hides a smaller
+    sphere inside it: every point must land on the outer sphere, and no two
+    points may be closer than the requested spacing.
     """
+    from scipy.spatial import cKDTree
+    self.delayDisplay("Starting the external shell test")
 
-    self.delayDisplay("Starting the test")
-
-    # Get/create input data
-
-    import SampleData
-    registerSampleData()
-    inputVolume = SampleData.downloadSample('TemplateKey1')
-    self.delayDisplay('Loaded test data set')
-
-    inputScalarRange = inputVolume.GetImageData().GetScalarRange()
-    self.assertEqual(inputScalarRange[0], 0)
-    self.assertEqual(inputScalarRange[1], 695)
-
-    outputVolume = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode")
-    threshold = 100
-
-    # Test the module logic
+    outerRadius, innerRadius = 20.0, 8.0
+    append = vtk.vtkAppendPolyData()
+    for radius in [outerRadius, innerRadius]:
+      sphere = vtk.vtkSphereSource()
+      sphere.SetRadius(radius)
+      sphere.SetThetaResolution(64)
+      sphere.SetPhiResolution(64)
+      sphere.Update()
+      append.AddInputData(sphere.GetOutput())
+    append.Update()
+    modelNode = slicer.modules.models.logic().AddModel(append.GetOutput())
 
     logic = PseudoLMGeneratorLogic()
+    visibility = logic.computeSurfaceVisibility(modelNode, viewCount=60, renderSize=512)
+    # the outer sphere carries 20^2 / (20^2 + 8^2) = 86% of the total area
+    shell = logic.extractExternalShell(visibility, minimumOpenness=0.0)
+    self.assertAlmostEqual(shell['externalAreaFraction'], outerRadius**2 / (outerRadius**2 + innerRadius**2), delta=0.02)
+    # every point on a convex surface is seen from about half of all directions
+    self.assertGreater(np.median(visibility['openness'][visibility['openness'] > 0]), 0.3)
 
-    # Test algorithm with non-inverted threshold
-    logic.process(inputVolume, outputVolume, threshold, True)
-    outputScalarRange = outputVolume.GetImageData().GetScalarRange()
-    self.assertEqual(outputScalarRange[0], inputScalarRange[0])
-    self.assertEqual(outputScalarRange[1], threshold)
-
-    # Test algorithm with inverted threshold
-    logic.process(inputVolume, outputVolume, threshold, False)
-    outputScalarRange = outputVolume.GetImageData().GetScalarRange()
-    self.assertEqual(outputScalarRange[0], inputScalarRange[0])
-    self.assertEqual(outputScalarRange[1], inputScalarRange[1])
+    spacingPercentage = 0.05
+    landmarkNode = logic.generateExternalShellLandmarks(modelNode, spacingPercentage, visibility=visibility)
+    points = slicer.util.arrayFromMarkupsControlPoints(landmarkNode)
+    self.assertGreater(len(points), 100)
+    distanceFromCenter = np.linalg.norm(points, axis=1)
+    self.assertGreater(distanceFromCenter.min(), 0.99 * outerRadius)
+    radius = spacingPercentage * modelNode.GetPolyData().GetLength()
+    nearestDistances, _ = cKDTree(points).query(points, k=2)
+    self.assertGreaterEqual(nearestDistances[:, 1].min(), radius * (1 - 1e-6))
+    self.assertEqual(landmarkNode.GetNthControlPointDescription(0), "Semi")
 
     self.delayDisplay('Test passed')
