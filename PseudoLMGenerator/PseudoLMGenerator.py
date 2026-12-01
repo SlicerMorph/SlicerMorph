@@ -280,7 +280,7 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
       progressDialog.setValue(int(100 * done / total))
       slicer.app.processEvents()
       if progressDialog.wasCanceled:
-        raise RuntimeError("Finding the external surface was cancelled.")
+        raise KeyboardInterrupt("Finding the external surface was cancelled.")
     try:
       visibility = PseudoLMGeneratorLogic().computeSurfaceVisibility(modelNode, progressCallback=updateProgress)
     finally:
@@ -315,6 +315,8 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
           self.externalShellPoints = np.vstack([block for block in self.externalShellSymmetricPoints if len(block)])
         else:
           self.externalShellPoints = logic.sampleExternalShell(shell, spacingPercentage)
+      except KeyboardInterrupt:
+        return  # cancelled from the progress dialog: nothing to report
       except Exception as e:
         slicer.util.errorDisplay(f"Could not sample the external shell: {e}")
         return
@@ -513,7 +515,7 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     origin = center - (float(center @ normal) - offset) * normal
 
     tilt = np.degrees(np.arccos(min(1.0, abs(float(normal @ guessNormal)))))
-    logging.info("PseudoLMGenerator: auto symmetry plane tilt %.2f deg from initial axis, mean mirror misfit %.4f" % (tilt, misfit))
+    logging.info(f"PseudoLMGenerator: auto symmetry plane tilt {tilt:.2f} deg from initial axis, mean mirror misfit {misfit:.4f}")
 
     planeNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsPlaneNode', slicer.mrmlScene.GenerateUniqueName('SymmetryPlane'))
     planeNode.SetNormalWorld(normal.tolist())
@@ -1490,5 +1492,7 @@ class PseudoLMGeneratorTest(ScriptedLoadableModuleTest):
     detectedNormal = [0.0, 0.0, 0.0]
     planeNode.GetNormalWorld(detectedNormal)
     self.assertGreater(abs(detectedNormal[2]), 0.99)
+    slicer.mrmlScene.RemoveNode(planeNode)
+    slicer.mrmlScene.RemoveNode(boxNode)
 
     self.delayDisplay('Test passed')
