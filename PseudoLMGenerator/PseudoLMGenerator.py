@@ -58,6 +58,9 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     if self.surfaceVisibilityKey is not None and (currentNode is None or currentNode.GetID() != self.surfaceVisibilityKey[0]):
       self.surfaceVisibility = None
       self.surfaceVisibilityKey = None
+    if self.symmetricModelCache is not None and (currentNode is None or currentNode.GetID() != self.symmetricModelCache['key'][0]):
+      self.showOriginalModel()  # it was hidden while its symmetric copy was in use
+      self.symmetricModelCache = None  # the symmetric copy stays in the scene
     self.onToggleModel()
 
   def setup(self):
@@ -133,6 +136,15 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.symmetrizeCheckBox.checked = False
     self.symmetrizeCheckBox.setToolTip("If checked, the mid-sagittal plane is estimated automatically from the model and the template is made bilaterally symmetric, output as matched normal / inverse / midline landmark sets. Leave unchecked for structures that are not bilaterally symmetric.")
     templateFormLayout.addRow("Symmetrize the template", self.symmetrizeCheckBox)
+
+    # Second-level option of the symmetry step: make the model itself symmetric first
+    self.enforceModelSymmetryCheckBox = qt.QCheckBox()
+    self.enforceModelSymmetryCheckBox.checked = True
+    self.enforceModelSymmetryCheckBox.enabled = False
+    self.enforceModelSymmetryCheckBox.setToolTip("No real specimen is perfectly symmetric, and mirrored points do not lie on the surface of an asymmetric model. "
+                                                 "If checked, a symmetric copy of the model is made first, by averaging the model with its mirror image, and the template is built on that copy. "
+                                                 "The model is assumed to be complete (no missing parts). Uncheck only if the model is already symmetric, for example an atlas built from images and their mirror images.")
+    templateFormLayout.addRow("    Enforce symmetrization of the model", self.enforceModelSymmetryCheckBox)
 
     #
     # Set template scale factor
@@ -227,6 +239,11 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     # and minimum openness, so it is kept for reuse while those are tuned
     self.surfaceVisibility = None
     self.surfaceVisibilityKey = None
+    # the model the template is built on (the selected model or its symmetric
+    # copy), the symmetry plane as (origin, normal), and the cached symmetric copy
+    self.workingModel = None
+    self.symmetryPlane = None
+    self.symmetricModelCache = None
 
     # connections
     self.modelSelector.connect('currentNodeChanged(vtkMRMLNode*)', self.onSelect)
@@ -234,7 +251,8 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
       templateTypeButton.connect('toggled(bool)', self.onToggleModel)
     for shellParameter in [self.spacingTolerance, self.minimumOpenness]:
       shellParameter.connect('valueChanged(double)', self.onShellParameterChanged)
-    self.symmetrizeCheckBox.connect('toggled(bool)', self.onShellParameterChanged)
+    self.symmetrizeCheckBox.connect('toggled(bool)', self.onSymmetryOptionChanged)
+    self.enforceModelSymmetryCheckBox.connect('toggled(bool)', self.onSymmetryOptionChanged)
     self.getPointNumberButton.connect('clicked(bool)', self.onGetPointNumberButton)
     self.applySphereButton.connect('clicked(bool)', self.onApplySphereButton)
     self.projectPointsButton.connect('clicked(bool)', self.onProjectPointsButton)
@@ -257,6 +275,85 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.applySphereButton.enabled = False
     self.projectPointsButton.enabled = False
     self.cleanButton.enabled = False
+
+  def onSymmetryOptionChanged(self):
+    # The symmetry options decide which model the template is built on (the
+    # selected model or its symmetric copy), so the workflow restarts at
+    # "Get subsample number" for every template option.
+    self.enforceModelSymmetryCheckBox.enabled = self.symmetrizeCheckBox.checked
+    if not (self.symmetrizeCheckBox.checked and self.enforceModelSymmetryCheckBox.checked):
+      self.showOriginalModel()
+    self.applySphereButton.enabled = False
+    self.projectPointsButton.enabled = False
+    self.cleanButton.enabled = False
+
+  def showOriginalModel(self):
+    # Show the model that a cached symmetric copy was made from, and hide the copy.
+    cache = self.symmetricModelCache
+    if cache is None:
+      return
+    originalModel = slicer.mrmlScene.GetNodeByID(cache['key'][0])
+    if originalModel and originalModel.GetDisplayNode():
+      originalModel.SetDisplayVisibility(True)
+    symmetricModel = cache['symmetricModel']
+    if slicer.mrmlScene.IsNodePresent(symmetricModel) and symmetricModel.GetDisplayNode():
+      symmetricModel.SetDisplayVisibility(False)
+
+  def prepareWorkingModel(self):
+    """Choose the model the template is built on, and the symmetry plane.
+
+    Without symmetrization this is the selected model. With it, the symmetry
+    plane is detected on the selected model; if "Enforce symmetrization of the
+    model" is checked the template is built on a symmetric copy of the model
+    (made once and reused), otherwise on the model as it is.
+    """
+    logic = PseudoLMGeneratorLogic()
+    modelNode = self.modelSelector.currentNode()
+    self.workingModel = modelNode
+    self.symmetryPlane = None
+    cache = self.symmetricModelCache
+    if cache is not None and not slicer.mrmlScene.IsNodePresent(cache['symmetricModel']):
+      cache = self.symmetricModelCache = None
+    if not self.symmetrizeCheckBox.checked:
+      if cache is not None and cache['symmetricModel'].GetDisplayNode():
+        cache['symmetricModel'].SetDisplayVisibility(False)
+        modelNode.SetDisplayVisibility(True)
+      return
+
+    polyData = modelNode.GetPolyData()
+    key = (modelNode.GetID(), polyData.GetMTime())
+    spacing = self.spacingTolerance.value / 100 * polyData.GetLength()
+    def describe(asymmetry):
+      return (f"typical {asymmetry['median']:.3g}, worst areas {asymmetry['percentile95']:.3g} "
+              f"({100 * asymmetry['median'] / spacing:.0f}% and {100 * asymmetry['percentile95'] / spacing:.0f}% of the point spacing)")
+
+    if self.enforceModelSymmetryCheckBox.checked:
+      if cache is None or cache['key'] != key or cache['polyData'] is not polyData:
+        if cache is not None:
+          slicer.mrmlScene.RemoveNode(cache['symmetricModel'])  # outdated copy of this model
+          self.symmetricModelCache = None
+        slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+          symmetricModel, origin, normal, before, after = logic.symmetrizeModel(modelNode)
+        finally:
+          slicer.app.restoreOverrideCursor()
+        cache = self.symmetricModelCache = {'key': key, 'polyData': polyData, 'symmetricModel': symmetricModel,
+                                            'plane': (origin, normal), 'before': before, 'after': after}
+      self.workingModel = cache['symmetricModel']
+      self.symmetryPlane = cache['plane']
+      modelNode.SetDisplayVisibility(False)
+      self.workingModel.SetDisplayVisibility(True)
+      self.subsampleInfo.insertPlainText(f"Using the symmetric copy {self.workingModel.GetName()}. Left/right mismatch of the model before: {describe(cache['before'])}; after: {describe(cache['after'])}. \n")
+    else:
+      if cache is not None and cache['symmetricModel'].GetDisplayNode():
+        cache['symmetricModel'].SetDisplayVisibility(False)
+        modelNode.SetDisplayVisibility(True)
+      origin, normal = logic.detectSymmetryPlaneParameters(modelNode)
+      self.symmetryPlane = (origin, normal)
+      asymmetry = logic.measureModelAsymmetry(modelNode, origin, normal)
+      self.subsampleInfo.insertPlainText(f"Left/right mismatch of the model: {describe(asymmetry)}. \n")
+      if asymmetry['percentile95'] > 0.25 * spacing:
+        self.subsampleInfo.insertPlainText("WARNING: the model is not symmetric, so mirrored points will not lie on its surface. Check 'Enforce symmetrization of the model'. \n")
 
   def onShellParameterChanged(self):
     # In external shell mode the points are made at "Get subsample number" with
@@ -293,24 +390,24 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     logic = PseudoLMGeneratorLogic()
     spacingPercentage = self.spacingTolerance.value/100
     scaleFactor = self.scaleFactor.value/100
+    try:
+      self.prepareWorkingModel()
+    except Exception as e:
+      slicer.util.errorDisplay(f"Could not prepare the model for symmetrization: {e}")
+      return
     if self.EllipseType.isChecked():
-      template = logic.generateEllipseTemplate(self.modelSelector.currentNode(), spacingPercentage, scaleFactor)
+      template = logic.generateEllipseTemplate(self.workingModel, spacingPercentage, scaleFactor)
     elif self.SphereType.isChecked():
-      template = logic.generateSphereTemplate(self.modelSelector.currentNode(), spacingPercentage, scaleFactor)
+      template = logic.generateSphereTemplate(self.workingModel, spacingPercentage, scaleFactor)
     elif self.ExternalShellType.isChecked():
       try:
-        visibility = self.getSurfaceVisibility(self.modelSelector.currentNode())
+        visibility = self.getSurfaceVisibility(self.workingModel)
         shell = logic.extractExternalShell(visibility, self.minimumOpenness.value/100)
         self.externalShellSymmetricPoints = None
         if self.symmetrizeCheckBox.checked:
           # sample one side and the midline, and mirror: this keeps the spacing
           # even across the midline, unlike symmetrizing a finished point set
-          planeNode = logic.detectSymmetryPlane(self.modelSelector.currentNode())
-          planeOrigin = [0.0, 0.0, 0.0]
-          planeNormal = [0.0, 0.0, 0.0]
-          planeNode.GetOriginWorld(planeOrigin)
-          planeNode.GetNormalWorld(planeNormal)
-          slicer.mrmlScene.RemoveNode(planeNode)  # transient: only used to define the reflection
+          planeOrigin, planeNormal = self.symmetryPlane
           self.externalShellSymmetricPoints = logic.sampleExternalShellSymmetric(shell, spacingPercentage, planeOrigin, planeNormal)
           self.externalShellPoints = np.vstack([block for block in self.externalShellSymmetricPoints if len(block)])
         else:
@@ -328,7 +425,7 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
       self.applySphereButton.enabled = True
       return
     else:
-      template = logic.generateOriginalGeometryTemplate(self.modelSelector.currentNode(), spacingPercentage)
+      template = logic.generateOriginalGeometryTemplate(self.workingModel, spacingPercentage)
 
     self.templatePolyData = template
 
@@ -360,7 +457,7 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     logic = PseudoLMGeneratorLogic()
     isOriginalGeometry = self.OriginalType.isChecked()
     maxProjection = self.projectionFactor.value/100
-    projectionModel = self.modelSelector.currentNode().GetPolyData()
+    projectionModel = self.workingModel.GetPolyData()
     if isOriginalGeometry:
       projectionTemplate = projectionModel
     else:
@@ -408,8 +505,8 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
         normalNode, inverseNode, midlineNode, symmetricNode = logic.makeSymmetricLandmarkNodes(*self.externalShellSymmetricPoints)
         planeNode = None
       else:
-        planeNode = logic.detectSymmetryPlane(self.modelSelector.currentNode())
-        normalNode, inverseNode, midlineNode, symmetricNode = logic.symmetrizeTemplate(self.modelSelector.currentNode(), self.sphericalSemiLandmarks, planeNode, spacingPercentage)
+        planeNode = logic.makeSymmetryPlaneNode(*self.symmetryPlane)
+        normalNode, inverseNode, midlineNode, symmetricNode = logic.symmetrizeTemplate(self.workingModel, self.sphericalSemiLandmarks, planeNode, spacingPercentage)
       self.sphericalSemiLandmarks.SetDisplayVisibility(False)
       # group the matched sides + midline in a folder named after the joint landmark set
       folderName = symmetricNode.GetName().replace("SymmetricPseudoLandmarks", "SymmetricPseudoLMs")
@@ -445,6 +542,9 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     Uses ScriptedLoadableModuleLogic base class, available at:
     https://github.com/Slicer/Slicer/blob/master/Base/Python/slicer/ScriptedLoadableModule.py
     """
+
+  # off-screen render window shared by all calls of _countTriangleViews
+  _visibilityRenderContext = None
   def setAllLandmarksType(self,landmarkNode, setToSemiType):
     landmarkDescription = "Semi"
     if setToSemiType is False:
@@ -465,12 +565,22 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     return vertexFilter.GetOutput()
 
   def detectSymmetryPlane(self, modelNode, sampleSize=40000):
+    # Same as detectSymmetryPlaneParameters, returned as a vtkMRMLMarkupsPlaneNode.
+    return self.makeSymmetryPlaneNode(*self.detectSymmetryPlaneParameters(modelNode, sampleSize))
+
+  def makeSymmetryPlaneNode(self, origin, normal):
+    planeNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsPlaneNode', slicer.mrmlScene.GenerateUniqueName('SymmetryPlane'))
+    planeNode.SetNormalWorld(np.asarray(normal, dtype=float).tolist())
+    planeNode.SetOriginWorld(np.asarray(origin, dtype=float).tolist())
+    return planeNode
+
+  def detectSymmetryPlaneParameters(self, modelNode, sampleSize=40000):
     # Estimate the bilateral (mid-sagittal) symmetry plane automatically, with no
     # manually drawn plane and no assumption about surface orientation. The model
     # is reflected across an initial guess plane and the reflection is rigidly
     # registered back onto the original (reflective ICP); the composed improper
     # transform is the mirror operator, whose eigenvector for eigenvalue -1 is the
-    # plane normal. Returns a vtkMRMLMarkupsPlaneNode.
+    # plane normal. Returns the plane as (origin, normal) numpy arrays.
     points = slicer.util.arrayFromModelPoints(modelNode).astype(float)
     points = points[np.isfinite(points).all(axis=1)]
     center = points.mean(axis=0)
@@ -517,10 +627,151 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     tilt = np.degrees(np.arccos(min(1.0, abs(float(normal @ guessNormal)))))
     logging.info(f"PseudoLMGenerator: auto symmetry plane tilt {tilt:.2f} deg from initial axis, mean mirror misfit {misfit:.4f}")
 
-    planeNode = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLMarkupsPlaneNode', slicer.mrmlScene.GenerateUniqueName('SymmetryPlane'))
-    planeNode.SetNormalWorld(normal.tolist())
-    planeNode.SetOriginWorld(origin.tolist())
-    return planeNode
+    return origin, normal
+
+  def _vertexNormals(self, vertices, triangles):
+    # Area-weighted vertex normals (direction follows the triangle winding).
+    faceNormals = np.cross(vertices[triangles[:, 1]] - vertices[triangles[:, 0]], vertices[triangles[:, 2]] - vertices[triangles[:, 0]])
+    faceNormals[~np.isfinite(faceNormals).all(axis=1)] = 0.0
+    normals = np.zeros_like(vertices)
+    for corner in range(3):
+      for axis in range(3):
+        normals[:, axis] += np.bincount(triangles[:, corner], weights=faceNormals[:, axis], minlength=len(vertices))
+    return normals / np.maximum(np.linalg.norm(normals, axis=1), 1e-300)[:, None]
+
+  def _mirrorGap(self, vertices, triangles, origin, normal):
+    # For each vertex, the signed distance (along the surface normal) to the
+    # mirror image of the surface, and the direction it is measured along. The
+    # mirror image is represented by its vertices and their tangent planes.
+    # Vertices whose nearest mirrored vertex faces the other way (the far side
+    # of thin bone, or a part with no counterpart) are flagged as not matched.
+    normals = self._vertexNormals(vertices, triangles)
+    mirroredVertices = vertices - 2.0 * ((vertices - origin) @ normal)[:, None] * normal[None]
+    mirroredNormals = normals - 2.0 * (normals @ normal)[:, None] * normal[None]
+    nearest = self._nearestPointIndex(mirroredVertices, vertices)
+    direction = mirroredNormals[nearest]
+    gap = np.einsum('ij,ij->i', mirroredVertices[nearest] - vertices, direction)
+    matched = np.einsum('ij,ij->i', normals, direction) > 0.3
+    return gap, direction, matched
+
+  def _asymmetrySummary(self, gap, matched):
+    values = np.abs(gap[matched]) if matched.any() else np.zeros(1)
+    return {'median': float(np.median(values)), 'percentile95': float(np.percentile(values, 95)), 'mean': float(values.mean())}
+
+  def measureModelAsymmetry(self, modelNode, origin, normal):
+    """Left/right mismatch of a model about a plane: the distance between the
+    surface and its mirror image, as a dict with the median, mean and 95th
+    percentile over the surface (in model units)."""
+    _, vertices, triangles, _ = self._triangulate(modelNode.GetPolyData())
+    finite = np.isfinite(vertices).all(axis=1)
+    vertices = np.where(finite[:, None], vertices, vertices[finite].mean(axis=0))
+    gap, _, matched = self._mirrorGap(vertices, triangles, np.asarray(origin, dtype=float), np.asarray(normal, dtype=float))
+    return self._asymmetrySummary(gap, matched & finite)
+
+  def _smoothThroughSpace(self, points, displacements, weights, sigma):
+    # Weighted Gaussian average (width sigma) of displacement vectors given at
+    # points, evaluated back at the points. The average is taken through space
+    # (on a grid), so both faces of thin bone and neighboring structures move
+    # together and the surface does not fold.
+    from vtk.util import numpy_support
+    cell = sigma / 1.5
+    low = points.min(axis=0) - 5.0 * sigma
+    dimensions = np.ceil((points.max(axis=0) + 5.0 * sigma - low) / cell).astype(np.int64) + 1
+    gridPosition = (points - low) / cell
+    base = np.floor(gridPosition).astype(np.int64)
+    fraction = gridPosition - base
+    cellCount = int(dimensions.prod())
+    values = np.column_stack([displacements * weights[:, None], weights])
+    grid = np.zeros((cellCount, 4))
+    corners = []
+    for dz in (0, 1):
+      for dy in (0, 1):
+        for dx in (0, 1):
+          cornerWeight = ((fraction[:, 0] if dx else 1.0 - fraction[:, 0]) * (fraction[:, 1] if dy else 1.0 - fraction[:, 1])
+                          * (fraction[:, 2] if dz else 1.0 - fraction[:, 2]))
+          cornerIndex = ((base[:, 2] + dz) * dimensions[1] + (base[:, 1] + dy)) * dimensions[0] + (base[:, 0] + dx)
+          corners.append((cornerIndex, cornerWeight))
+          for component in range(4):
+            grid[:, component] += np.bincount(cornerIndex, weights=cornerWeight * values[:, component], minlength=cellCount)
+    image = vtk.vtkImageData()
+    image.SetDimensions(int(dimensions[0]), int(dimensions[1]), int(dimensions[2]))
+    scalars = numpy_support.numpy_to_vtk(grid, deep=True)
+    image.GetPointData().SetScalars(scalars)
+    smoother = vtk.vtkImageGaussianSmooth()
+    smoother.SetInputData(image)
+    smoother.SetDimensionality(3)
+    smoother.SetStandardDeviations(1.5, 1.5, 1.5)  # in grid cells = sigma
+    smoother.SetRadiusFactors(3.0, 3.0, 3.0)
+    smoother.Update()
+    smoothed = numpy_support.vtk_to_numpy(smoother.GetOutput().GetPointData().GetScalars())
+    result = np.zeros((len(points), 4))
+    for cornerIndex, cornerWeight in corners:
+      result += cornerWeight[:, None] * smoothed[cornerIndex]
+    return result[:, :3] / np.maximum(result[:, 3], 1e-12)[:, None]
+
+  def symmetrizeVertices(self, vertices, triangles, origin, normal, smoothingScales=(0.04, 0.02, 0.01, 0.01, 0.005, 0.005, 0.005, 0.005)):
+    """Make a surface symmetric about a plane by averaging it with its mirror image.
+
+    In each pass every vertex is moved half of the way to the mirror image of
+    the surface; since the mirror image moves the same amount towards it, the
+    two meet in the middle. The moves are smoothed through space before they
+    are applied, first broadly and then finely (smoothingScales, as fractions
+    of the model diagonal), so that the surface deforms without folding. The
+    surface is assumed to be complete: a part that exists on one side only
+    has nothing to be averaged with.
+
+    Returns the new vertices and the left/right mismatch before and after
+    (dicts as returned by measureModelAsymmetry).
+    """
+    origin = np.asarray(origin, dtype=float)
+    normal = np.asarray(normal, dtype=float)
+    normal = normal / np.linalg.norm(normal)
+    vertices = np.array(vertices, dtype=np.float64)
+    diagonal = float(np.linalg.norm(vertices.max(axis=0) - vertices.min(axis=0)))
+    before = None
+    for scale in smoothingScales:
+      gap, direction, matched = self._mirrorGap(vertices, triangles, origin, normal)
+      if before is None:
+        before = self._asymmetrySummary(gap, matched)
+      if not matched.any():
+        break
+      move = 0.5 * gap[:, None] * direction
+      move[~matched] = 0.0
+      vertices = vertices + self._smoothThroughSpace(vertices, move, matched.astype(np.float64), scale * diagonal)
+    gap, _, matched = self._mirrorGap(vertices, triangles, origin, normal)
+    after = self._asymmetrySummary(gap, matched)
+    if before is None:
+      before = after
+    return vertices, before, after
+
+  def symmetrizeModel(self, modelNode, planeOrigin=None, planeNormal=None):
+    """Make a symmetric copy of a model by averaging it with its mirror image.
+
+    The symmetry plane is detected automatically unless given. Returns the new
+    model node (named <model>_symmetric; same triangles as the input, vertices
+    moved), the plane origin and normal, and the left/right mismatch before
+    and after. The input model is not changed. The model is assumed to be
+    complete and not under a transform.
+    """
+    from vtk.util import numpy_support
+    if planeOrigin is None or planeNormal is None:
+      planeOrigin, planeNormal = self.detectSymmetryPlaneParameters(modelNode)
+    surface, vertices, triangles, _ = self._triangulate(modelNode.GetPolyData())
+    if not np.isfinite(vertices).all():
+      raise ValueError("The model has points with invalid coordinates.")
+    newVertices, before, after = self.symmetrizeVertices(vertices, triangles, planeOrigin, planeNormal)
+    symmetricPolyData = vtk.vtkPolyData()
+    symmetricPolyData.DeepCopy(surface)
+    symmetricPolyData.GetPoints().SetData(numpy_support.numpy_to_vtk(newVertices, deep=True))
+    symmetricPolyData.GetPointData().SetNormals(None)  # normals of the input no longer apply
+    symmetricPolyData.GetCellData().SetNormals(None)
+    symmetricModel = slicer.modules.models.logic().AddModel(symmetricPolyData)
+    symmetricModel.SetName(slicer.mrmlScene.GenerateUniqueName(modelNode.GetName() + "_symmetric"))
+    if modelNode.GetDisplayNode() and symmetricModel.GetDisplayNode():
+      symmetricModel.GetDisplayNode().SetColor(modelNode.GetDisplayNode().GetColor())
+    logging.info(f"PseudoLMGenerator: symmetrized {modelNode.GetName()}: median mismatch {before['median']:.4g} -> {after['median']:.4g}, "
+                 f"95th percentile {before['percentile95']:.4g} -> {after['percentile95']:.4g}")
+    return symmetricModel, np.asarray(planeOrigin, dtype=float), np.asarray(planeNormal, dtype=float), before, after
 
   def symmetrizeTemplate(self, modelNode, landmarkNode, plane, samplingPercentage):
     # Build a bilaterally symmetric template from the generated landmarks and
@@ -888,42 +1139,52 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     center = bounds.mean(axis=1)
     radius = 0.5 * np.linalg.norm(bounds[:, 1] - bounds[:, 0])
 
-    renderWindow = vtk.vtkRenderWindow()
-    renderWindow.SetOffScreenRendering(1)
+    # One off-screen render window is created the first time and then reused
+    # for every later call: each new off-screen window holds on to graphics
+    # resources, and creating a fresh one per call crashed Slicer after a few
+    # calls in one session. (Do not call renderWindow.Finalize() to release it
+    # instead; on macOS that leaves Slicer to crash at exit.)
+    context = PseudoLMGeneratorLogic._visibilityRenderContext
+    if context is None:
+      renderWindow = vtk.vtkRenderWindow()
+      renderWindow.SetOffScreenRendering(1)
+      renderer = vtk.vtkRenderer()
+      renderWindow.AddRenderer(renderer)
+      mapper = vtk.vtkPolyDataMapper()
+      mapper.ScalarVisibilityOff()
+      actor = vtk.vtkActor()
+      actor.SetMapper(mapper)
+      renderer.AddActor(actor)
+      renderer.GetActiveCamera().ParallelProjectionOn()
+      selector = vtk.vtkHardwareSelector()
+      selector.SetRenderer(renderer)
+      selector.SetFieldAssociation(vtk.vtkDataObject.FIELD_ASSOCIATION_CELLS)
+      context = PseudoLMGeneratorLogic._visibilityRenderContext = (renderWindow, renderer, mapper, selector)
+    renderWindow, renderer, mapper, selector = context
     renderWindow.SetSize(renderSize, renderSize)
-    renderer = vtk.vtkRenderer()
-    renderWindow.AddRenderer(renderer)
-    mapper = vtk.vtkPolyDataMapper()
     mapper.SetInputData(surface)
-    mapper.ScalarVisibilityOff()
-    actor = vtk.vtkActor()
-    actor.SetMapper(mapper)
-    renderer.AddActor(actor)
     camera = renderer.GetActiveCamera()
-    camera.ParallelProjectionOn()
     camera.SetParallelScale(1.02 * radius)
-    selector = vtk.vtkHardwareSelector()
-    selector.SetRenderer(renderer)
-    selector.SetFieldAssociation(vtk.vtkDataObject.FIELD_ASSOCIATION_CELLS)
-    # Note: do not call renderWindow.Finalize(); on macOS that leaves Slicer to
-    # crash at exit. The window is released normally when it goes out of scope.
-    for viewIndex, direction in enumerate(self._sphereDirections(viewCount)):
-      viewUp = np.cross(direction, [0.0, 0.0, 1.0])
-      if np.linalg.norm(viewUp) < 0.1:
-        viewUp = np.cross(direction, [0.0, 1.0, 0.0])
-      camera.SetFocalPoint(*center)
-      camera.SetPosition(*(center + 3.0 * radius * direction))
-      camera.SetViewUp(*viewUp)
-      renderer.ResetCameraClippingRange()
-      renderWindow.Render()  # the selector needs a rendered frame
-      selector.SetArea(0, 0, renderSize - 1, renderSize - 1)
-      selection = selector.Select()
-      for nodeIndex in range(selection.GetNumberOfNodes()):
-        cellIds = selection.GetNode(nodeIndex).GetSelectionList()
-        if cellIds is not None and cellIds.GetNumberOfTuples() > 0:
-          viewCounts[numpy_support.vtk_to_numpy(cellIds)] += 1
-      if progressCallback:
-        progressCallback(viewIndex + 1, viewCount)
+    try:
+      for viewIndex, direction in enumerate(self._sphereDirections(viewCount)):
+        viewUp = np.cross(direction, [0.0, 0.0, 1.0])
+        if np.linalg.norm(viewUp) < 0.1:
+          viewUp = np.cross(direction, [0.0, 1.0, 0.0])
+        camera.SetFocalPoint(*center)
+        camera.SetPosition(*(center + 3.0 * radius * direction))
+        camera.SetViewUp(*viewUp)
+        renderer.ResetCameraClippingRange()
+        renderWindow.Render()  # the selector needs a rendered frame
+        selector.SetArea(0, 0, renderSize - 1, renderSize - 1)
+        selection = selector.Select()
+        for nodeIndex in range(selection.GetNumberOfNodes()):
+          cellIds = selection.GetNode(nodeIndex).GetSelectionList()
+          if cellIds is not None and cellIds.GetNumberOfTuples() > 0:
+            viewCounts[numpy_support.vtk_to_numpy(cellIds)] += 1
+        if progressCallback:
+          progressCallback(viewIndex + 1, viewCount)
+    finally:
+      mapper.SetInputData(vtk.vtkPolyData())  # do not keep the model alive between calls
     pixelSize = 2.0 * 1.02 * radius / renderSize
     return viewCounts, pixelSize
 
@@ -1405,6 +1666,8 @@ class PseudoLMGeneratorTest(ScriptedLoadableModuleTest):
       """
     self.setUp()
     self.test_ExternalShell()
+    self.setUp()
+    self.test_SymmetrizeModel()
 
   def test_ExternalShell(self):
     """External shell (Poisson-disk) sampling on a sphere that hides a smaller
@@ -1494,5 +1757,55 @@ class PseudoLMGeneratorTest(ScriptedLoadableModuleTest):
     self.assertGreater(abs(detectedNormal[2]), 0.99)
     slicer.mrmlScene.RemoveNode(planeNode)
     slicer.mrmlScene.RemoveNode(boxNode)
+
+    self.delayDisplay('Test passed')
+
+  def test_SymmetrizeModel(self):
+    """Model symmetrization on an ellipsoid-like shape with a bump on one side
+    only: the symmetric copy must match its mirror image much better than the
+    input does, without folding, and keep the triangles of the input.
+    """
+    self.delayDisplay("Starting the model symmetrization test")
+    sphere = vtk.vtkSphereSource()
+    sphere.SetRadius(1.0)
+    sphere.SetThetaResolution(96)
+    sphere.SetPhiResolution(96)
+    sphere.Update()
+    from vtk.util import numpy_support
+    points = numpy_support.vtk_to_numpy(sphere.GetOutput().GetPoints().GetData()).astype(np.float64)
+    # no mirror symmetry in x or y; symmetric in z except for a bump at z > 0
+    points = points * np.array([20.0, 14.0, 10.0])
+    points[:, 0] *= np.where(points[:, 0] > 0, 1.3, 1.0)
+    points[:, 1] *= np.where(points[:, 1] > 0, 1.2, 1.0)
+    bump = 1.5 * np.exp(-((points[:, 0] - 8.0) ** 2 + (points[:, 1] - 3.0) ** 2) / 40.0)
+    bumpHeight = np.where(points[:, 2] > 0, bump * points[:, 2] / 10.0, 0.0)
+    points[:, 2] += bumpHeight
+    polyData = vtk.vtkPolyData()
+    polyData.DeepCopy(sphere.GetOutput())
+    polyData.GetPoints().SetData(numpy_support.numpy_to_vtk(points, deep=True))
+    modelNode = slicer.modules.models.logic().AddModel(polyData)
+    modelNode.SetName("asymmetricShape")
+
+    logic = PseudoLMGeneratorLogic()
+    symmetricModel, origin, normal, before, after = logic.symmetrizeModel(modelNode)
+    self.assertGreater(abs(normal[2]), 0.99)
+    self.assertTrue(symmetricModel.GetName().startswith("asymmetricShape_symmetric"))
+    self.assertEqual(symmetricModel.GetPolyData().GetNumberOfPolys(), modelNode.GetPolyData().GetNumberOfPolys())
+    self.assertGreater(before['percentile95'], 0.3)  # the bump is 1.5 high
+    self.assertLess(after['percentile95'], 0.25 * before['percentile95'])
+    # measured independently on the result
+    self.assertLess(logic.measureModelAsymmetry(symmetricModel, origin, normal)['percentile95'], 0.25 * before['percentile95'])
+    # the input model is untouched and no triangle was turned over
+    self.assertTrue(np.allclose(slicer.util.arrayFromModelPoints(modelNode), points, atol=1e-5))
+    _, oldVertices, triangles, _ = logic._triangulate(modelNode.GetPolyData())
+    _, newVertices, _, _ = logic._triangulate(symmetricModel.GetPolyData())
+    def faceNormals(vertices):
+      return np.cross(vertices[triangles[:, 1]] - vertices[triangles[:, 0]], vertices[triangles[:, 2]] - vertices[triangles[:, 0]])
+    self.assertFalse((np.einsum('ij,ij->i', faceNormals(oldVertices), faceNormals(newVertices)) < 0).any())
+    # the bump is shared out: about half its height is left at its top
+    top = int(np.argmax(bumpHeight))
+    remaining = (newVertices[top, 2] - (points[top, 2] - bumpHeight[top])) / bumpHeight[top]
+    self.assertGreater(remaining, 0.3)
+    self.assertLess(remaining, 0.7)
 
     self.delayDisplay('Test passed')
