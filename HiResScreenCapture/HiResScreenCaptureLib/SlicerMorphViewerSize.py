@@ -289,10 +289,9 @@ class ViewerSizeController(qt.QWidget):
 
     def onUndockViewer(self):
         self._populateViewerComboBox()
-        viewerIndex = self.viewerComboBox.currentIndex
-        if viewerIndex < 0:
-            viewerIndex = 0
-        self._undock(viewerIndex)
+        self._undock()
+        if not self._viewerIsUndocked:
+            return
         self.undockViewerButton.enabled = False
         self.redockViewerButton.enabled = True
         self.undockChanged.emit(True)
@@ -329,15 +328,7 @@ class ViewerSizeController(qt.QWidget):
         """Return the 3D widget whose live size we should track."""
         if self._viewerIsUndocked and self._threeDWidget:
             return self._threeDWidget
-        layoutManager = slicer.app.layoutManager()
-        if not layoutManager:
-            return None
-        viewerIndex = self.viewerComboBox.currentIndex
-        if viewerIndex < 0 or viewerIndex >= layoutManager.threeDViewCount:
-            viewerIndex = 0
-        if layoutManager.threeDViewCount == 0:
-            return None
-        return layoutManager.threeDWidget(viewerIndex)
+        return self._selectedThreeDWidget()
 
     def _tickSizeUpdate(self):
         """Periodic update of the spinboxes and emission of sizeChanged."""
@@ -369,21 +360,65 @@ class ViewerSizeController(qt.QWidget):
         layoutManager = slicer.app.layoutManager()
         if not layoutManager:
             return
-        current = self.viewerComboBox.currentIndex
-        self.viewerComboBox.clear()
+        # Each item stores its view node ID, and the selection is remembered
+        # by that ID rather than by row. Only views shown in the current
+        # layout are listed: Slicer keeps the widgets of views from earlier
+        # layouts (e.g. View2/View3 after leaving a triple-3D layout), and
+        # those are hidden, so they must not be offered or picked.
+        currentID = self._selectedViewNodeID()
+        nodes = []
         for i in range(layoutManager.threeDViewCount):
             node = layoutManager.threeDWidget(i).mrmlViewNode()
-            name = node.GetName() if node and node.GetName() else f"3D View {i + 1}"
-            self.viewerComboBox.addItem(name)
-        if 0 <= current < self.viewerComboBox.count:
-            self.viewerComboBox.currentIndex = current
+            if node is not None and node.IsMappedInLayout():
+                nodes.append(node)
+        # Widget order is not stable across sessions; list by view number.
+        nodes.sort(key=lambda n: n.GetLayoutName() or "")
+        self.viewerComboBox.blockSignals(True)
+        self.viewerComboBox.clear()
+        restoreIndex = -1
+        view1Index = -1
+        for node in nodes:
+            row = self.viewerComboBox.count
+            name = node.GetName() or f"3D View {node.GetLayoutName()}"
+            self.viewerComboBox.addItem(name, node.GetID())
+            if currentID and node.GetID() == currentID:
+                restoreIndex = row
+            if node.GetLayoutName() == "1":
+                view1Index = row
+        # Keep the user's choice if that view still exists; otherwise
+        # default to View 1, where data is normally loaded (#452).
+        if restoreIndex >= 0:
+            self.viewerComboBox.currentIndex = restoreIndex
+        elif view1Index >= 0:
+            self.viewerComboBox.currentIndex = view1Index
+        elif self.viewerComboBox.count > 0:
+            self.viewerComboBox.currentIndex = 0
+        self.viewerComboBox.blockSignals(False)
 
-    def _undock(self, viewerIndex):
+    def _selectedViewNodeID(self):
+        index = self.viewerComboBox.currentIndex
+        if index < 0:
+            return None
+        return self.viewerComboBox.itemData(index) or None
+
+    def _selectedThreeDWidget(self):
+        """Return the 3D widget chosen in the combo box, or None."""
+        layoutManager = slicer.app.layoutManager()
+        viewNodeID = self._selectedViewNodeID()
+        if not layoutManager or not viewNodeID:
+            return None
+        viewNode = slicer.mrmlScene.GetNodeByID(viewNodeID)
+        return layoutManager.viewWidget(viewNode) if viewNode else None
+
+    def _undock(self):
         if self._viewerIsUndocked:
+            return
+        widget = self._selectedThreeDWidget()
+        if widget is None:
             return
         layoutManager = slicer.app.layoutManager()
         self._originalLayout = layoutManager.layout
-        self._threeDWidget = layoutManager.threeDWidget(viewerIndex)
+        self._threeDWidget = widget
         self._threeDWidget.setParent(None)
         self._threeDWidget.show()
         # On macOS the VTK OpenGL surface needs a forced render after

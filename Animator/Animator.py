@@ -8,6 +8,32 @@ import vtk, qt, ctk, slicer
 from slicer.ScriptedLoadableModule import *
 import logging
 
+
+def primaryThreeDWidget():
+  """Return the 3D widget for View 1, where data is normally loaded.
+
+  layoutManager.threeDWidget(0) is not guaranteed to be View 1 in
+  multi-3D-view layouts (#452), and Slicer also keeps hidden widgets of
+  views from earlier layouts. So prefer View 1 if it is shown in the
+  current layout, then any shown 3D view, then the first 3D widget.
+  Returns None if there is no 3D view at all.
+  """
+  layoutManager = slicer.app.layoutManager()
+  if not layoutManager or layoutManager.threeDViewCount == 0:
+    return None
+  firstShown = None
+  for i in range(layoutManager.threeDViewCount):
+    widget = layoutManager.threeDWidget(i)
+    viewNode = widget.mrmlViewNode()
+    if viewNode is None or not viewNode.IsMappedInLayout():
+      continue
+    if viewNode.GetLayoutName() == "1":
+      return widget
+    if firstShown is None:
+      firstShown = widget
+  return firstShown or layoutManager.threeDWidget(0)
+
+
 #
 # action classes
 #
@@ -48,8 +74,7 @@ class CameraRotationAction(AnimatorAction):
     return False
 
   def defaultAction(self):
-    layoutManager = slicer.app.layoutManager()
-    threeDView = layoutManager.threeDWidget(0).threeDView()
+    threeDView = primaryThreeDWidget().threeDView()
     animatedCamera = threeDView.cameraNode()
     referenceCamera = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLCameraNode')
     referenceCamera.SetName('referenceCamera')
@@ -743,8 +768,7 @@ class SceneSnapshotAction(AnimatorAction):
     return False
 
   def defaultAction(self):
-    layoutManager = slicer.app.layoutManager()
-    threeDWidget = layoutManager.threeDWidget(0) if layoutManager else None
+    threeDWidget = primaryThreeDWidget()
     threeDView = threeDWidget.threeDView() if threeDWidget else None
     cameraNode = threeDView.cameraNode() if threeDView else None
     if cameraNode is None:
@@ -862,8 +886,8 @@ class SceneSnapshotAction(AnimatorAction):
     layout.addRow(advanced)
 
     # The actual timeline editor
-    layoutManager = slicer.app.layoutManager()
-    threeDView = layoutManager.threeDWidget(0).threeDView() if layoutManager else None
+    threeDWidget = primaryThreeDWidget()
+    threeDView = threeDWidget.threeDView() if threeDWidget else None
     from AnimatorLib.SnapshotTimelineWidget import SnapshotTimelineWidget
     # When the editor is opened non-modal, AnimatorActionsGUI will set
     # self.onChanged to a callback that persists the action to the
