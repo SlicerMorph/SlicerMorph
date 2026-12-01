@@ -2151,9 +2151,14 @@ class GPAWidget(ScriptedLoadableModuleWidget):
     log = self.ui.GPALogTextbox.insertPlainText
     try:
       modelPaths = logic.matchModelsToLandmarks(self.inputFilePaths, modelsDir)
-    except Exception as error:
+    except ValueError as error:
       slicer.util.messageBox(f"Surface sliding cannot start: the models do not match the landmark files.\n\n{error}")
       log(f"Analysis stopped: the models in {modelsDir} do not match the landmark files.\n{error}\n")
+      return False
+    except Exception as error:
+      logging.exception("GPA: pairing models with landmark files failed")
+      slicer.util.messageBox(f"Surface sliding cannot start.\n\n{error}")
+      log(f"Analysis stopped: surface sliding cannot start: {error}\n")
       return False
     n = len(modelPaths)
     maxIterations = 10   # gpa_lib.runGPAWithSliders default: a frame check plus up to 9 sliding passes
@@ -4073,7 +4078,14 @@ class GPALogic(ScriptedLoadableModuleLogic):
     try:
       import dataset_matcher
     except ImportError:
-      slicer.packaging.pip_ensure([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
+      try:
+        slicer.packaging.pip_ensure([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
+        import dataset_matcher
+      except Exception as error:
+        # Not a mismatch: the matching package itself is unavailable (install declined or failed).
+        raise RuntimeError(
+          "Surface sliding needs the 'dataset-matcher' Python package to pair models with "
+          f"landmark files, and it could not be installed: {error}") from error
     from dataset_matcher import list_files, match_report
     models = list_files(modelsDir, list(self.SLIDING_MODEL_EXTENSIONS), natural=True)
     report = match_report(landmarkPaths, models, name="models")
