@@ -93,6 +93,47 @@ class ALPACA(ScriptedLoadableModule):
   """
 
 
+def confirmRepairNonFiniteVertices(modelNodes, moduleName="ALPACA"):
+    """Check models for vertices with NaN or infinite coordinates before a run.
+
+    Such vertices make the subsampling/FPFH step fail ("Point id doesn't exist").
+    If any are found, ask the user whether to remove them (and the faces that use
+    them) from the models in the scene. Returns True if the run can go ahead.
+    Also used by FastModelAlign.
+    """
+    logic = ALPACALogic()
+    badModels = []
+    for modelNode in modelNodes:
+        if modelNode is None or any(modelNode is node for node, _ in badModels):
+            continue
+        count = logic.countNonFiniteVertices(modelNode)
+        if count:
+            badModels.append((modelNode, count))
+    if not badModels:
+        return True
+
+    details = "\n".join(
+        f'  "{node.GetName()}": {count} invalid vertices' for node, count in badModels
+    )
+    message = (
+        f"{moduleName} cannot run on models with vertices whose coordinates are "
+        f"invalid (NaN or infinite):\n\n{details}\n\n"
+        "Remove these vertices, and the faces that use them, from the models? "
+        "The models in the scene will be changed; save them to keep the repair."
+    )
+    if not slicer.app.testingEnabled() and not slicer.util.confirmYesNoDisplay(
+        message, windowTitle=f"{moduleName}: invalid model vertices"
+    ):
+        logging.info(f"{moduleName}: run cancelled, models have invalid vertices.")
+        return False
+    for node, count in badModels:
+        removed = logic.removeNonFiniteVertices(node)
+        logging.info(
+            f'{moduleName}: removed {removed} invalid vertices from "{node.GetName()}".'
+        )
+    return True
+
+
 #
 # ALPACAWidget
 #
@@ -447,8 +488,19 @@ class ALPACAWidget(_ALPACATemplatesWidget, ScriptedLoadableModuleWidget):
         points_tranformed = np.reshape(points_tranformed, [-1, 3])
         return points_tranformed
 
+    def _restoreInputModelVisibility(self):
+        """Show the input models again after a failed run hid them."""
+        for selector in (self.ui.sourceModelSelector, self.ui.targetModelSelector):
+            node = selector.currentNode()
+            if node is not None and node.GetDisplayNode() is not None:
+                node.GetDisplayNode().SetVisibility(True)
+
     def onSubsampleButton(self):
         if not self._ensureDependencies():
+            return
+        if not confirmRepairNonFiniteVertices(
+            [self.ui.sourceModelSelector.currentNode(), self.ui.targetModelSelector.currentNode()]
+        ):
             return
         try:
             if self.targetCloudNodeTest is not None:
@@ -478,24 +530,30 @@ class ALPACAWidget(_ALPACATemplatesWidget, ScriptedLoadableModuleWidget):
             False
         )
 
-        (
-            self.sourcePoints,
-            self.targetPoints,
-            self.sourceFeatures,
-            self.targetFeatures,
-            self.voxelSize,
-            self.scalingFactor,
-        ) = logic.runSubsample(
-            self.sourceModelNode_clone,
-            self.targetModelNode,
-            self.ui.scalingCheckBox.checked,
-            self.parameterDictionary,
-            self.ui.poissonSubsampleCheckBox.checked,
-        )
+        try:
+            with slicer.util.tryWithErrorDisplay("Subsampling failed.", waitCursor=True):
+                try:
+                    (
+                        self.sourcePoints,
+                        self.targetPoints,
+                        self.sourceFeatures,
+                        self.targetFeatures,
+                        self.voxelSize,
+                        self.scalingFactor,
+                    ) = logic.runSubsample(
+                        self.sourceModelNode_clone,
+                        self.targetModelNode,
+                        self.ui.scalingCheckBox.checked,
+                        self.parameterDictionary,
+                        self.ui.poissonSubsampleCheckBox.checked,
+                    )
+                except Exception:
+                    self._restoreInputModelVisibility()
+                    raise
+        finally:
+            slicer.mrmlScene.RemoveNode(self.sourceModelNode_clone)
         # Convert to VTK points for visualization
         self.targetVTK = logic.convertPointsToVTK(self.targetPoints)
-
-        slicer.mrmlScene.RemoveNode(self.sourceModelNode_clone)
 
         # Display target points
         blue = [0, 0, 1]
@@ -537,6 +595,18 @@ class ALPACAWidget(_ALPACATemplatesWidget, ScriptedLoadableModuleWidget):
     def onRunALPACAButton(self):
         if not self._ensureDependencies():
             return
+        if not confirmRepairNonFiniteVertices(
+            [self.ui.sourceModelSelector.currentNode(), self.ui.targetModelSelector.currentNode()]
+        ):
+            return
+        with slicer.util.tryWithErrorDisplay("ALPACA single alignment failed.", waitCursor=True):
+            try:
+                self._runSingleAlignment()
+            except Exception:
+                self._restoreInputModelVisibility()
+                raise
+
+    def _runSingleAlignment(self):
         run_counter = (
             self.runALPACACounter()
         )  # the counter for executing this function in str format
@@ -1213,6 +1283,66 @@ class ALPACALogic(_ALPACATemplatesLogic, ScriptedLoadableModuleLogic):
             self.progressCallback(message)
         else:
             print(message)
+
+    def countNonFiniteVertices(self, modelNode):
+        """Number of vertices of a model node with NaN or infinite coordinates."""
+        polyData = modelNode.GetPolyData() if modelNode is not None else None
+        if polyData is None or polyData.GetPoints() is None:
+            return 0
+        points = vtk_np.vtk_to_numpy(polyData.GetPoints().GetData())
+        return int(np.count_nonzero(~np.isfinite(points).all(axis=1)))
+
+    def removeNonFiniteVertices(self, modelNode):
+        """Remove vertices with NaN or infinite coordinates, and every cell that uses
+        them, from a model node. Other vertices are kept as they are (no merging).
+        Returns the number of vertices removed.
+        """
+        polyData = modelNode.GetPolyData()
+        if polyData is None or polyData.GetPoints() is None:
+            return 0
+        points = vtk_np.vtk_to_numpy(polyData.GetPoints().GetData())
+        badPointIds = np.flatnonzero(~np.isfinite(points).all(axis=1))
+        if badPointIds.size == 0:
+            return 0
+        repaired = vtk.vtkPolyData()
+        repaired.DeepCopy(polyData)
+        repaired.BuildLinks()
+        cellIds = vtk.vtkIdList()
+        for pointId in badPointIds:
+            repaired.GetPointCells(int(pointId), cellIds)
+            for i in range(cellIds.GetNumberOfIds()):
+                repaired.DeleteCell(cellIds.GetId(i))
+        repaired.RemoveDeletedCells()
+        # Drop the now-unused vertices without otherwise changing the mesh.
+        cleaner = vtk.vtkCleanPolyData()
+        cleaner.SetInputData(repaired)
+        cleaner.PointMergingOff()
+        cleaner.ConvertLinesToPointsOff()
+        cleaner.ConvertPolysToLinesOff()
+        cleaner.ConvertStripsToPolysOff()
+        cleaner.Update()
+        modelNode.SetAndObservePolyData(cleaner.GetOutput())
+        return int(badPointIds.size)
+
+    def dropNonFinitePoints(self, points, normals, label):
+        """Drop subsampled points whose coordinates or normals are NaN or infinite.
+
+        A single NaN vertex in the input mesh turns one voxel-grid point into NaN,
+        and itk-fpfh then fails with "Point id doesn't exist".
+        """
+        keep = np.isfinite(points).all(axis=1) & np.isfinite(normals).all(axis=1)
+        if keep.all():
+            return points, normals
+        logging.warning(
+            f"ALPACA: dropped {np.count_nonzero(~keep)} subsampled {label} point(s) with "
+            f"NaN or infinite coordinates or normals; the {label} model has invalid vertices."
+        )
+        if not keep.any():
+            raise ValueError(
+                f"The {label} model has no valid points left after subsampling; "
+                "check it for vertices with NaN or infinite coordinates."
+            )
+        return points[keep], normals[keep]
 
     def performMeshQC(self, meshPath):
         """Perform quality control checks on a mesh file
@@ -2803,6 +2933,12 @@ class ALPACALogic(_ALPACATemplatesLogic, ScriptedLoadableModuleLogic):
         )
         fixedMeshPoints, fixedMeshPointNormals = self.extract_pca_normal(
             targetMesh_vtk, 30
+        )
+        movingMeshPoints, movingMeshPointNormals = self.dropNonFinitePoints(
+            movingMeshPoints, movingMeshPointNormals, "source"
+        )
+        fixedMeshPoints, fixedMeshPointNormals = self.dropNonFinitePoints(
+            fixedMeshPoints, fixedMeshPointNormals, "target"
         )
 
         print("------------------------------------------------------------")
