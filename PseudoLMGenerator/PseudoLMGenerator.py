@@ -59,6 +59,7 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
       self.surfaceVisibility = None
       self.surfaceVisibilityKey = None
     if self.symmetricModelCache is not None and (currentNode is None or currentNode.GetID() != self.symmetricModelCache['key'][0]):
+      self.showOriginalModel()  # it was hidden while its symmetric copy was in use
       self.symmetricModelCache = None  # the symmetric copy stays in the scene
     self.onToggleModel()
 
@@ -280,9 +281,23 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     # selected model or its symmetric copy), so the workflow restarts at
     # "Get subsample number" for every template option.
     self.enforceModelSymmetryCheckBox.enabled = self.symmetrizeCheckBox.checked
+    if not (self.symmetrizeCheckBox.checked and self.enforceModelSymmetryCheckBox.checked):
+      self.showOriginalModel()
     self.applySphereButton.enabled = False
     self.projectPointsButton.enabled = False
     self.cleanButton.enabled = False
+
+  def showOriginalModel(self):
+    # Show the model that a cached symmetric copy was made from, and hide the copy.
+    cache = self.symmetricModelCache
+    if cache is None:
+      return
+    originalModel = slicer.mrmlScene.GetNodeByID(cache['key'][0])
+    if originalModel and originalModel.GetDisplayNode():
+      originalModel.SetDisplayVisibility(True)
+    symmetricModel = cache['symmetricModel']
+    if slicer.mrmlScene.IsNodePresent(symmetricModel) and symmetricModel.GetDisplayNode():
+      symmetricModel.SetDisplayVisibility(False)
 
   def prepareWorkingModel(self):
     """Choose the model the template is built on, and the symmetry plane.
@@ -314,6 +329,9 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
 
     if self.enforceModelSymmetryCheckBox.checked:
       if cache is None or cache['key'] != key or cache['polyData'] is not polyData:
+        if cache is not None:
+          slicer.mrmlScene.RemoveNode(cache['symmetricModel'])  # outdated copy of this model
+          self.symmetricModelCache = None
         slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
         try:
           symmetricModel, origin, normal, before, after = logic.symmetrizeModel(modelNode)
