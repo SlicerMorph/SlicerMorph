@@ -1,1 +1,1 @@
-dataset-matcher @ git+https://github.com/SlicerMorph/dataset-matcher.git
+dataset-matcher @ git+https://github.com/SlicerMorph/dataset-matcher.git@v0.2.0
