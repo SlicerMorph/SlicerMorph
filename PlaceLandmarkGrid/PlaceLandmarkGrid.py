@@ -1180,6 +1180,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         return None
       qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
       try:
+        viewDirections = self.viewDirections()   # loading data into an empty scene resets the cameras
         self.closeTransferSpecimen()
         specimen = self.transferSpecimens[name]
         with open(self.transferTemplatePath.currentPath) as templateFile:
@@ -1225,7 +1226,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         if specimen["status"] == "not processed":
           specimen["notes"] = "; ".join(notes) + (" " if notes else "") + "(not saved yet)"
         slicer.app.processEvents()
-        self.frameModelInViews(modelNode)
+        self.frameModelInViews(modelNode, viewDirections)
       except Exception as e:
         import traceback
         logging.error(f"PlaceLandmarkGrid: could not open {name}: {traceback.format_exc()}")
@@ -1238,10 +1239,23 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.transferStatusLabel.text = "{}: {}".format(name, "; ".join(notes) if notes else "no problems found")
       return status, notes
 
-    def frameModelInViews(self, modelNode):
+    def viewDirections(self):
+      """For each 3D view: the direction the camera looks from and which way is up."""
+      directions = []
+      layoutManager = slicer.app.layoutManager()
+      for viewIndex in range(layoutManager.threeDViewCount):
+        cameraNode = slicer.modules.cameras.logic().GetViewActiveCameraNode(layoutManager.threeDWidget(viewIndex).mrmlViewNode())
+        if cameraNode is None:
+          directions.append(None)
+          continue
+        camera = cameraNode.GetCamera()
+        directions.append((np.array(camera.GetPosition()) - np.array(camera.GetFocalPoint()), np.array(camera.GetViewUp())))
+      return directions
+
+    def frameModelInViews(self, modelNode, viewDirections=None):
       """
-      Centre the model in every 3D view and zoom to it. The direction the user is looking from is kept,
-      so once a specimen has been turned to a useful side, the next ones open the same way.
+      Centre the model in every 3D view and zoom to it. The direction the user was looking from (and which
+      way was up) is kept, so once a specimen has been turned to a useful side, the next ones open the same way.
       """
       bounds = [0.0] * 6
       modelNode.GetRASBounds(bounds)
@@ -1256,7 +1270,12 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         if cameraNode is None:
           continue
         camera = cameraNode.GetCamera()
-        direction = np.array(camera.GetPosition()) - np.array(camera.GetFocalPoint())
+        saved = viewDirections[viewIndex] if viewDirections and viewIndex < len(viewDirections) else None
+        if saved is not None:
+          direction, viewUp = saved
+          camera.SetViewUp(*viewUp)
+        else:
+          direction = np.array(camera.GetPosition()) - np.array(camera.GetFocalPoint())
         length = np.linalg.norm(direction)
         direction = direction / length if length > 0 else np.array([0.0, 0.0, 1.0])
         wasModifying = cameraNode.StartModify()
