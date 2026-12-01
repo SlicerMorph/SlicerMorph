@@ -4065,7 +4065,44 @@ class GPALogic(ScriptedLoadableModuleLogic):
 
   # Model file types accepted for surface-aware sliding (read by Slicer's model reader).
   SLIDING_MODEL_EXTENSIONS = ('.ply', '.vtk', '.vtp', '.stl', '.obj')
-  DATASET_MATCHER_REQUIREMENT = "dataset-matcher @ git+https://github.com/SlicerMorph/dataset-matcher.git"
+  # Pinned to a tagged release, so a change on dataset-matcher's main branch cannot reach users
+  # unannounced. Keep in step with MergeMarkups/Resources/requirements_MergeMarkups.txt.
+  DATASET_MATCHER_VERSION = "0.2.0"
+  DATASET_MATCHER_REQUIREMENT = (
+    f"dataset-matcher @ git+https://github.com/SlicerMorph/dataset-matcher.git@v{DATASET_MATCHER_VERSION}")
+
+  def ensureDatasetMatcher(self):
+    """Import dataset-matcher, installing the pinned release if it is missing, or updating it
+    if an older copy is installed (MergeMarkups may have installed 0.1.0, which lacks the
+    report API used here). Raises RuntimeError if it cannot be made available."""
+    import sys
+    from importlib.metadata import PackageNotFoundError, version
+    from packaging.version import Version
+    try:
+      try:
+        installed = version("dataset-matcher")
+      except PackageNotFoundError:
+        installed = None
+      if installed is None:
+        slicer.packaging.pip_ensure([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
+      elif Version(installed) < Version(self.DATASET_MATCHER_VERSION):
+        # pip_ensure accepts any installed version of a URL requirement, so update explicitly.
+        if not slicer.util.confirmOkCancelDisplay(
+            f"Surface sliding needs version {self.DATASET_MATCHER_VERSION} of the 'dataset-matcher' "
+            f"Python package; version {installed} is installed. Update it now?",
+            windowTitle="GPA - Update Python Package"):
+          raise RuntimeError("the update was declined")
+        slicer.packaging.pip_install([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
+        # Drop an already-imported old copy so the import below picks up the new one.
+        for name in [m for m in sys.modules if m == "dataset_matcher" or m.startswith("dataset_matcher.")]:
+          del sys.modules[name]
+      import dataset_matcher
+    except Exception as error:
+      # Not a mismatch: the matching package itself is unavailable (install declined or failed).
+      raise RuntimeError(
+        "Surface sliding needs the 'dataset-matcher' Python package to pair models with "
+        f"landmark files, and it could not be installed: {error}") from error
+    return dataset_matcher
 
   def matchModelsToLandmarks(self, landmarkPaths, modelsDir):
     """Pair each landmark file with the model of the same name in modelsDir
@@ -4075,18 +4112,8 @@ class GPALogic(ScriptedLoadableModuleLogic):
     Extra models in the folder are allowed (the landmark selection may be a subset)."""
     if not os.path.isdir(modelsDir):
       raise ValueError(f"The models folder does not exist: {modelsDir}")
-    try:
-      import dataset_matcher
-    except ImportError:
-      try:
-        slicer.packaging.pip_ensure([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
-        import dataset_matcher
-      except Exception as error:
-        # Not a mismatch: the matching package itself is unavailable (install declined or failed).
-        raise RuntimeError(
-          "Surface sliding needs the 'dataset-matcher' Python package to pair models with "
-          f"landmark files, and it could not be installed: {error}") from error
-    from dataset_matcher import list_files, match_report
+    dataset_matcher = self.ensureDatasetMatcher()
+    list_files, match_report = dataset_matcher.list_files, dataset_matcher.match_report
     models = list_files(modelsDir, list(self.SLIDING_MODEL_EXTENSIONS), natural=True)
     report = match_report(landmarkPaths, models, name="models")
     problems = []
