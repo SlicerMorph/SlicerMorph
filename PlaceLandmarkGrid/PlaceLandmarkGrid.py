@@ -951,6 +951,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       self.transferDirty = False
       self.transferStopRequested = False
       self.transferOriginalLandmarks = None
+      self.transferOpenStatus = ("error", ["no specimen open"])
       self.transferScanButton.connect('clicked(bool)', self.onTransferScan)
       self.transferFlaggedOnlyCheckBox.connect('toggled(bool)', self.refreshTransferTable)
       self.transferOpenButton.connect('clicked(bool)', self.onTransferOpenSelected)
@@ -986,15 +987,23 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         self.transferStatusLabel.text = problem
         return
       landmarkFiles = {}
+      duplicates = []
       for fileName in sorted(os.listdir(self.transferLandmarkDir.currentPath)):
         for extension in self.TRANSFER_LANDMARK_EXTENSIONS:
           if fileName.lower().endswith(extension):
-            landmarkFiles.setdefault(fileName[:-len(extension)], fileName)
+            base = fileName[:-len(extension)]
+            if base in landmarkFiles:
+              duplicates.append(base)
+            landmarkFiles.setdefault(base, fileName)
       specimens = {}
       unmatched = 0
+      otherTemplate = 0
       for fileName in sorted(os.listdir(self.transferModelDir.currentPath)):
         base, extension = os.path.splitext(fileName)
         if extension.lower() not in self.TRANSFER_MODEL_EXTENSIONS:
+          continue
+        if base in specimens:
+          duplicates.append(base)
           continue
         if base not in landmarkFiles:
           unmatched += 1
@@ -1005,12 +1014,38 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         record = self.readTransferRecord(base)
         if record:
           specimen.update({"status": record.get("status", "error"), "reviewed": bool(record.get("reviewed")), "notes": "; ".join(record.get("warnings", []))})
+        elif self.readTransferRecordFile(base) is not None:
+          otherTemplate += 1
+          specimen["notes"] = "earlier result was made with a different template"
         specimens[base] = specimen
       self.transferSpecimens = specimens
       self.refreshTransferTable()
-      self.transferStatusLabel.text = "%d specimens found%s." % (len(specimens), (" (%d models have no landmark file with the same name)" % unmatched) if unmatched else "")
+      remarks = []
+      if unmatched:
+        remarks.append("%d models have no landmark file with the same name" % unmatched)
+      if duplicates:
+        remarks.append("more than one file for %s: only the first one is used" % ", ".join(sorted(set(duplicates))))
+      if otherTemplate:
+        remarks.append("%d earlier results were made with a different template and will be redone" % otherTemplate)
+      self.transferStatusLabel.text = "%d specimens found%s." % (len(specimens), (" (" + "; ".join(remarks) + ")") if remarks else "")
 
-    def readTransferRecord(self, name):
+    def templateFingerprint(self):
+      """Fingerprint of the template's content, stored in each record so records of another template are not reused."""
+      import hashlib
+      try:
+        with open(self.transferTemplatePath.currentPath, "rb") as templateFile:
+          return hashlib.sha1(templateFile.read()).hexdigest()
+      except OSError:
+        return None
+
+    def readTransferRecord(self, name, sameTemplateOnly=True):
+      """The saved record of a specimen, or None. A record made with a different template is ignored."""
+      record = self.readTransferRecordFile(name)
+      if record is not None and sameTemplateOnly and record.get("template_sha1") != self.templateFingerprint():
+        return None
+      return record
+
+    def readTransferRecordFile(self, name):
       path = self.transferRecordPath(name)
       if not os.path.isfile(path):
         return None
@@ -1204,7 +1239,11 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         self.fiducialSelector.setCurrentNode(landmarkNode)
         notes = []
         status = "ok"
-        error = self.applyTemplate(template, landmarkNode)
+        polyData = modelNode.GetPolyData()
+        if polyData is None or polyData.GetNumberOfCells() == 0:
+          error = "the model file has no surface"
+        else:
+          error = self.applyTemplate(template, landmarkNode)
         if error:
           status = "error"
           notes = [error]
@@ -1232,7 +1271,12 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         import traceback
         logging.error(f"PlaceLandmarkGrid: could not open {name}: {traceback.format_exc()}")
         status = "error"
-        notes = [str(e)]
+        notes = ["could not open: %s" % e]
+        if self.transferCurrent is None:
+          # nothing to save: record the failure so it shows in the table, the report and "Next needing attention"
+          self.writeTransferRecord(name, {"status": "error", "reviewed": False, "warnings": notes})
+          self.transferSpecimens[name].update({"status": "error", "reviewed": False, "notes": "; ".join(notes)})
+          self.writeTransferReport()
       finally:
         slicer.app.resumeRender()
         qt.QApplication.restoreOverrideCursor()
@@ -1328,19 +1372,25 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         for edge, midNode in enumerate((patch.midPoint0, patch.midPoint1, patch.midPoint2, patch.midPoint3)):
           if patch.midPointEdited[edge]:
             midpoints.append({"patch": patchIndex, "edge": edge, "position": list(midNode.GetNthControlPointPosition(0))})
-      record = {"specimen": name, "status": status, "reviewed": bool(reviewed), "warnings": notes,
+      # 2. a specimen that could not be processed is never marked reviewed, so it keeps coming up for attention
+      reviewed = bool(reviewed) and status != "error"
+      self.writeTransferRecord(name, {"status": status, "reviewed": reviewed, "warnings": notes,
                 "fixed_landmarks": fixedNumber, "semi_landmarks": semiNumber,
-                "template": os.path.basename(self.transferTemplatePath.currentPath),
-                "moved_landmark_indexes": movedLandmarks, "landmarks": landmarks.tolist(), "midpoints": midpoints,
-                "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
-      with open(self.transferRecordPath(name), "w") as recordFile:
-        json.dump(record, recordFile, indent=1)
-      self.transferSpecimens[name].update({"status": status, "reviewed": bool(reviewed), "notes": "; ".join(notes)})
+                "moved_landmark_indexes": movedLandmarks, "landmarks": landmarks.tolist(), "midpoints": midpoints})
+      self.transferSpecimens[name].update({"status": status, "reviewed": reviewed, "notes": "; ".join(notes)})
       self.transferDirty = False
       self.writeTransferReport()
       self.refreshTransferTable()
       self.transferStatusLabel.text = f"{name} saved ({status})."
       return status != "error"
+
+    def writeTransferRecord(self, name, fields):
+      os.makedirs(os.path.dirname(self.transferRecordPath(name)), exist_ok=True)
+      record = {"specimen": name, "template": os.path.basename(self.transferTemplatePath.currentPath),
+                "template_sha1": self.templateFingerprint(), "saved": time.strftime("%Y-%m-%d %H:%M:%S")}
+      record.update(fields)
+      with open(self.transferRecordPath(name), "w") as recordFile:
+        json.dump(record, recordFile, indent=1)
 
     def writeTransferReport(self):
       """One line per specimen in transfer_report.csv in the output folder."""
@@ -1373,7 +1423,8 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
           if self.transferStopRequested:
             break
           self.openTransferSpecimen(name, ask=False)
-          self.saveTransferSpecimen(reviewed=False)
+          if self.transferCurrent == name:
+            self.saveTransferSpecimen(reviewed=False)
           done += 1
           self.transferStatusLabel.text = "Processed %d of %d (%s)." % (done, len(names), name)
           slicer.app.processEvents()
@@ -2223,6 +2274,9 @@ class PlaceLandmarkGridLogic(ScriptedLoadableModuleLogic):
       return projectedPointData
 
     def relaxGrid(self, gridNode, modelNode, gridResolution, relaxation, iterations):
+      if modelNode is None or modelNode.GetPolyData() is None or modelNode.GetPolyData().GetNumberOfCells() == 0:
+        logging.warning("PlaceLandmarkGrid: no surface to relax the grid on; relaxation skipped")
+        return
       gridResolutionU = gridResolution
       gridResolutionV = gridResolution
       gridPointsPolyData = vtk.vtkPolyData()
