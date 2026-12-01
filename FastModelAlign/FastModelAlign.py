@@ -354,8 +354,18 @@ class FastModelAlignWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return False
         return True
 
+    def _confirmInputModels(self):
+        """Offer to repair input models with NaN/infinite vertices; False cancels the run."""
+        import ALPACA
+        return ALPACA.confirmRepairNonFiniteVertices(
+            [self.ui.sourceModelSelector.currentNode(), self.ui.targetModelSelector.currentNode()],
+            "FastModelAlign",
+        )
+
     def onSubsampleButton(self):
         if not self._ensureDependencies():
+            return
+        if not self._confirmInputModels():
             return
         try:
             if self.targetCloudNodeTest is not None:
@@ -383,24 +393,28 @@ class FastModelAlignWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.targetModelNode = self.ui.targetModelSelector.currentNode()
         # self.targetModelNode.GetDisplayNode().SetVisibility(False)
 
-        (
-            self.sourcePoints,
-            self.targetPoints,
-            self.sourceFeatures,
-            self.targetFeatures,
-            self.voxelSize,
-            self.scaling,
-        ) = logic.runSubsample(
-            self.sourceModelNode_clone,
-            self.targetModelNode,
-            self.ui.scalingCheckBox.checked,
-            self.parameterDictionary,
-            self.ui.poissonSubsampleCheckBox.checked,
-        )
+        # tryWithErrorDisplay shows the error and then re-raises it, so on failure
+        # nothing below this block runs.
+        try:
+            with slicer.util.tryWithErrorDisplay(_("Subsampling failed."), waitCursor=True):
+                (
+                    self.sourcePoints,
+                    self.targetPoints,
+                    self.sourceFeatures,
+                    self.targetFeatures,
+                    self.voxelSize,
+                    self.scaling,
+                ) = logic.runSubsample(
+                    self.sourceModelNode_clone,
+                    self.targetModelNode,
+                    self.ui.scalingCheckBox.checked,
+                    self.parameterDictionary,
+                    self.ui.poissonSubsampleCheckBox.checked,
+                )
+        finally:
+            slicer.mrmlScene.RemoveNode(self.sourceModelNode_clone)
         # Convert to VTK points for visualization
         self.targetVTK = logic.convertPointsToVTK(self.targetPoints)
-
-        slicer.mrmlScene.RemoveNode(self.sourceModelNode_clone)
 
         # Output information on spycpdubsampling
         self.ui.subsampleInfo.clear()
@@ -433,6 +447,32 @@ class FastModelAlignWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """
         if not self._ensureDependencies():
             return
+        if not self._confirmInputModels():
+            return
+        with slicer.util.tryWithErrorDisplay(_("Registration failed."), waitCursor=True):
+            try:
+                self._runRegistration()
+            except Exception:
+                self._cleanUpFailedRegistration()
+                raise
+
+    def _cleanUpFailedRegistration(self):
+        """Close a progress dialog left open by the failed step, remove the working
+        copy of the source model, and show the input models again."""
+        logic = getattr(self, "registrationLogic", None)
+        if logic is not None and getattr(logic, "progress", None) is not None:
+            logic.progress.finish()
+        workingCopy = getattr(self, "sourceModelNode", None)
+        if (workingCopy is not None and workingCopy.GetScene() is not None
+                and workingCopy.GetName() == "Source_working_copy"):
+            slicer.mrmlScene.RemoveNode(workingCopy)
+            self.sourceModelNode = None
+        for selector in (self.ui.sourceModelSelector, self.ui.targetModelSelector):
+            node = selector.currentNode()
+            if node is not None and node.GetDisplayNode() is not None:
+                node.GetDisplayNode().SetVisibility(True)
+
+    def _runRegistration(self):
         try:
             if hasattr(self, 'targetCloudNodeTest') and self.targetCloudNodeTest is not None:
                 slicer.mrmlScene.RemoveNode(self.targetCloudNodeTest)
@@ -447,6 +487,7 @@ class FastModelAlignWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.targetModelNode = self.ui.targetModelSelector.currentNode()
 
         logic = FastModelAlignLogic()
+        self.registrationLogic = logic  # so a failed run can close its progress dialog
 
         # Clone the source model for registration
         shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
