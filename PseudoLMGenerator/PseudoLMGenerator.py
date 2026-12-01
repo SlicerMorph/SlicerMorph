@@ -165,8 +165,8 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.minimumOpenness.enabled = False
     self.minimumOpenness.singleStep = 1
     self.minimumOpenness.minimum = 0
-    self.minimumOpenness.maximum = 20
-    self.minimumOpenness.value = 3
+    self.minimumOpenness.maximum = 30
+    self.minimumOpenness.value = 8
     self.minimumOpenness.setToolTip("External shell only: keep surface that can be seen from at least this percentage of directions around the model. "
                                     "Higher values drop surfaces seen only deep through openings, such as the inside of foramina or the endocranium through the foramen magnum. "
                                     "0 keeps every surface that can be seen from outside.")
@@ -784,7 +784,11 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
   #     from is its "openness": open outer surface is seen from a wide range of
   #     directions, while surface glimpsed deep through an opening (inside a
   #     foramen, or the endocranium through the foramen magnum) is seen from
-  #     only a few. A minimum openness drops such recesses.
+  #     only a few. A minimum openness drops such recesses. On mouse skulls
+  #     the internal surfaces fall below about 5% and the outer surface above
+  #     about 12%, hence the default of 8%. Openness is
+  #     smoothed along the mesh surface only, never through space (see
+  #     computeSurfaceVisibility).
   #  2. Points are placed on the external triangles only, by Poisson-disk
   #     sampling (vtkPoissonDiskSampler) of a dense area-uniform sample of them.
   #     Every output point lies exactly on the mesh surface, and no two points
@@ -882,54 +886,67 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     pixelSize = 2.0 * 1.02 * radius / renderSize
     return viewCounts, pixelSize
 
-  def computeSurfaceVisibility(self, modelNode, viewCount=162, renderSize=1024, progressCallback=None):
+  def computeSurfaceVisibility(self, modelNode, viewCount=162, renderSize=None, smoothingIterations=None, progressCallback=None):
     """Measure how open to the outside each triangle of a model's surface is.
 
     Returns a dict with the surface vertices, triangles and areas, the openness
     of each triangle (fraction of viewCount directions it is seen from, 0 if it
     cannot be seen from outside) and the model diagonal length. This is the slow
-    step; pass the result to extractExternalShell. progressCallback(done, total),
-    if given, is called after each rendered view.
+    step; pass the result to extractExternalShell. renderSize (pixels) and
+    smoothingIterations are chosen from the triangle size when not given.
+    progressCallback(done, total), if given, is called after each rendered view.
     """
-    from scipy.spatial import cKDTree
     polyData = modelNode.GetPolyData()
     if polyData is None or polyData.GetNumberOfPoints() == 0:
       raise ValueError("The model has no geometry.")
     surface, vertices, triangles, areas = self._triangulate(polyData)
+    if not (areas > 0).any():
+      raise ValueError("The model has no surface triangles.")
+
+    # A triangle smaller than a pixel wins a pixel in only some of the views it
+    # is visible in, which under-counts its openness. The render size is chosen
+    # so that a typical triangle is at least two pixels across (within limits).
+    edgeLength = np.sqrt(2.31 * np.median(areas[areas > 0]))  # equilateral triangle of median area
+    diagonal = surface.GetLength()
+    if renderSize is None:
+      renderSize = 1024
+      if np.isfinite(diagonal) and edgeLength > 0:
+        renderSize = int(np.clip(256 * np.ceil(2.0 * 1.02 * diagonal / edgeLength / 256.0), 1024, 2048))
     viewCounts, pixelSize = self._countTriangleViews(surface, viewCount, renderSize, progressCallback)
-    viewFraction = viewCounts / float(viewCount)
     if not viewCounts.any():
       raise RuntimeError("Off-screen rendering found no visible surface. 3D rendering (OpenGL) may not be available in this session.")
-    centroids = vertices[triangles].mean(axis=1)
-    finite = np.isfinite(centroids).all(axis=1)
-    seen = (viewCounts > 0) & finite
-    openness = np.zeros(len(triangles))
-    if seen.any():
-      # A visible triangle smaller than a pixel can be missed in every view, so
-      # an unseen triangle within 1.5 pixels of a seen one is treated as seen.
-      reachable = seen.copy()
-      unseen = np.flatnonzero(~seen & finite)
-      if len(unseen):
-        distances, _ = cKDTree(centroids[seen]).query(centroids[unseen], distance_upper_bound=1.5 * pixelSize)
-        reachable[unseen[np.isfinite(distances)]] = True
-      # Small triangles also win pixels in fewer views than their neighbors,
-      # which makes the raw view fraction noisy on dense meshes. Openness is
-      # therefore the area-weighted mean view fraction of the seen triangles in
-      # a neighborhood of about +/-0.7% of the model size, computed on a voxel
-      # grid of 1/150 of the diagonal.
-      from scipy.ndimage import uniform_filter
-      origin = centroids[finite].min(axis=0)
-      voxelSize = max(np.linalg.norm(centroids[finite].max(axis=0) - origin), np.finfo(float).tiny) / 150.0
-      voxel = np.floor((np.where(finite[:, None], centroids, origin) - origin) / voxelSize).astype(np.int64)
-      gridShape = tuple(voxel.max(axis=0) + 1)
-      flatVoxel = np.ravel_multi_index(voxel.T, gridShape)
-      weights = np.where(seen, areas, 0.0)
-      weightGrid = np.bincount(flatVoxel, weights=weights, minlength=int(np.prod(gridShape))).reshape(gridShape)
-      valueGrid = np.bincount(flatVoxel, weights=weights * viewFraction, minlength=int(np.prod(gridShape))).reshape(gridShape)
-      weightGrid = uniform_filter(weightGrid, size=3, mode='constant')
-      valueGrid = uniform_filter(valueGrid, size=3, mode='constant')
-      smoothed = valueGrid.ravel()[flatVoxel] / np.maximum(weightGrid.ravel()[flatVoxel], 1e-300)
-      openness = np.where(reachable, smoothed, 0.0)
+    viewFraction = viewCounts / float(viewCount)
+    finite = np.isfinite(vertices[triangles]).all(axis=(1, 2))
+    seen = (viewCounts > 0) & finite & (areas > 0)
+
+    # The remaining pixel noise is averaged out ALONG THE SURFACE: each pass
+    # replaces a triangle's value by the area-weighted mean of the seen
+    # triangles that share a vertex with it. Averaging through space instead
+    # (by distance) must not be used here: across thin bone it mixes the outer
+    # surface with the internal surface a fraction of a millimeter behind it,
+    # which makes the internal surface look open. Vertices are matched by
+    # position so this also works when triangles do not share vertex indices.
+    if smoothingIterations is None:
+      smoothingIterations = int(np.clip(np.ceil(4.0 * pixelSize / edgeLength), 2, 8)) if edgeLength > 0 else 2
+    _, vertexIds = np.unique(np.nan_to_num(vertices), axis=0, return_inverse=True)
+    corners = vertexIds.ravel()[triangles]
+    vertexCount = int(corners.max()) + 1
+    flatCorners = corners.ravel()
+    weight = np.where(seen, areas, 0.0)
+    value = weight * viewFraction
+    for _ in range(smoothingIterations):
+      vertexWeight = np.bincount(flatCorners, weights=np.repeat(weight, 3), minlength=vertexCount)
+      vertexValue = np.bincount(flatCorners, weights=np.repeat(value, 3), minlength=vertexCount)
+      weight = vertexWeight[corners].sum(axis=1)
+      value = vertexValue[corners].sum(axis=1)
+      scale = weight.max()
+      weight /= scale
+      value /= scale
+    # A visible sliver can be missed in every view, so an unseen triangle that
+    # shares a vertex with a seen one takes the smoothed value of its neighbors.
+    touchesSeen = (np.bincount(corners[seen].ravel(), minlength=vertexCount) > 0)[corners].any(axis=1)
+    valid = (seen | touchesSeen) & finite & (weight > 0)
+    openness = np.where(valid, value / np.maximum(weight, 1e-300), 0.0)
     return {
       'vertices': vertices,
       'triangles': triangles,
@@ -938,7 +955,7 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
       'diagonalLength': polyData.GetLength(),
     }
 
-  def extractExternalShell(self, visibility, minimumOpenness=0.03):
+  def extractExternalShell(self, visibility, minimumOpenness=0.08):
     """Select the external shell from computeSurfaceVisibility.
 
     Keeps the triangles that can be seen from outside from at least the
@@ -1010,7 +1027,7 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     sampler.Update()
     return numpy_support.vtk_to_numpy(sampler.GetOutput().GetPoints().GetData()).astype(np.float64)
 
-  def generateExternalShellLandmarks(self, modelNode, spacingPercentage, minimumOpenness=0.03, visibility=None):
+  def generateExternalShellLandmarks(self, modelNode, spacingPercentage, minimumOpenness=0.08, visibility=None):
     """Place evenly spaced pseudo-landmarks on the external shell of a model.
 
     Convenience wrapper for scripting: computes the surface visibility (unless
