@@ -20,6 +20,10 @@ import scipy.linalg as sp
 from vtk.util import numpy_support
 
 
+class _SurfaceSlidingCancelled(Exception):
+  """Raised from the model loader when the user cancels surface sliding."""
+
+
 class _PCAPlotMouseFilter(qt.QObject):
   """Qt event filter installed on every child widget of the qMRMLPlotView.
   We install on children because the qMRMLPlotView itself does not receive
@@ -340,13 +344,16 @@ class LMData:
       varianceMat = SampleScaleFactor*np.sqrt(varianceMat/(k-1))
     return varianceMat
 
-  def doGpa(self,BoasOption, semiLandmarkIndices=None, slidingMethod='BE'):
+  def doGpa(self,BoasOption, semiLandmarkIndices=None, slidingMethod='BE', **surfaceOptions):
+    """surfaceOptions (surfaces, keepSurfaces, iterCallback, surfaceResult) switch
+    sliding to the surface-aware method (gpa_lib.slideOnSurfaces). Sliding
+    requires centroid-size scaling, so they are only used when BoasOption is off."""
     i,j,k=self.lmOrig.shape
     self.centriodSize=np.zeros(k)
     for subjectNum in range(k):
       self.centriodSize[subjectNum]=np.linalg.norm(self.lmOrig[:,:,subjectNum]-self.lmOrig[:,:,subjectNum].mean(axis=0))
     if not BoasOption:
-      self.lm, self.mShape=gpa_lib.runGPA(self.lmOrig, semiLandmarkIndices=semiLandmarkIndices, slidingMethod=slidingMethod)
+      self.lm, self.mShape=gpa_lib.runGPA(self.lmOrig, semiLandmarkIndices=semiLandmarkIndices, slidingMethod=slidingMethod, **surfaceOptions)
     else:
       self.lm, self.mShape=gpa_lib.runGPANoScale(self.lmOrig, semiLandmarkIndices=semiLandmarkIndices, slidingMethod=slidingMethod)
     self.procdist = gpa_lib.procDist(self.lm, self.mShape)
@@ -489,6 +496,10 @@ class LMData:
 class GPAWidget(ScriptedLoadableModuleWidget):
   """Uses ScriptedLoadableModuleWidget base class, available at: https://github.com/Slicer/Slicer/blob/master/Base/Python/slicer/ScriptedLoadableModule.py
   """
+  # Output subfolder for the slid landmarks of a surface-sliding run. Files keep
+  # their input names so they still pair with the models by name.
+  SLID_LANDMARKS_FOLDER = "slid_landmarks"
+
   def __init__(self, parent=None):
       ScriptedLoadableModuleWidget.__init__(self, parent)
       self.ui = None
@@ -652,6 +663,11 @@ class GPAWidget(ScriptedLoadableModuleWidget):
     if getattr(self.ui, 'slidingMethodComboBox', None) and getattr(self.ui, 'semiSlidingCheckBox', None):
       self.ui.slidingMethodComboBox.enabled = self.ui.semiSlidingCheckBox.isChecked()
       self.ui.semiSlidingCheckBox.connect('toggled(bool)', self.ui.slidingMethodComboBox.setEnabled)
+    # Surface-aware sliding: an explicit option under sliding, with its models folder.
+    self.ui.slidingModelsPathLineEdit.filters = ctk.ctkPathLineEdit.Dirs
+    self.ui.semiSlidingCheckBox.connect('toggled(bool)', self._updateSurfaceSlidingWidgets)
+    self.ui.surfaceSlidingCheckBox.connect('toggled(bool)', self._updateSurfaceSlidingWidgets)
+    self._updateSurfaceSlidingWidgets()
 
     ################################### Explore tab connections
     self.ui.plotMeanButton3D.connect('clicked(bool)', self.toggleMeanPlot)
@@ -1426,6 +1442,14 @@ class GPAWidget(ScriptedLoadableModuleWidget):
     layoutSwitchAction.setData(layoutID)
 
   # Setup Analysis callbacks and helpers
+  def _updateSurfaceSlidingWidgets(self, _checked=None):
+    """The surface option needs sliding on; its models folder needs the surface option on."""
+    sliding = self.ui.semiSlidingCheckBox.isChecked()
+    self.ui.surfaceSlidingCheckBox.enabled = sliding
+    onSurface = sliding and self.ui.surfaceSlidingCheckBox.isChecked()
+    self.ui.slidingModelsLabel.enabled = onSurface
+    self.ui.slidingModelsPathLineEdit.enabled = onSurface
+
   def onClearButton(self):
     self.ui.inputFileTable.clear()
     self.inputFilePaths = []
@@ -1908,9 +1932,20 @@ class GPAWidget(ScriptedLoadableModuleWidget):
       if methodCombo is not None and str(methodCombo.currentText).strip().lower().startswith('proc'):
         slidingMethod = 'ProcD'
       methodLabel = 'Procrustes distance' if slidingMethod == 'ProcD' else 'bending energy'
-      self.LM.doGpa(self.BoasOption, semiLandmarkIndices=semiIndices, slidingMethod=slidingMethod)
+      if self.ui.surfaceSlidingCheckBox.isChecked():
+        modelsDir = (self.ui.slidingModelsPathLineEdit.currentPath or "").strip()
+        if not modelsDir:
+          slicer.util.messageBox(
+            "'Keep semi-landmarks on the surface' is checked, but no models folder is selected.\n\n"
+            "Select the folder with one model per subject, or uncheck the option to slide as in geomorph.")
+          self.ui.GPALogTextbox.insertPlainText("Analysis stopped: surface sliding needs a models folder.\n")
+          return
+        if not self._runSurfaceSliding(logic, modelsDir, semiIndices, slidingMethod, methodLabel):
+          return
+      else:
+        self.LM.doGpa(self.BoasOption, semiLandmarkIndices=semiIndices, slidingMethod=slidingMethod)
+        self.ui.GPALogTextbox.insertPlainText(f"Semi-landmark sliding enabled for {len(semiIndices)} points (criterion: {methodLabel}).\n")
       self._slidingApplied = True
-      self.ui.GPALogTextbox.insertPlainText(f"Semi-landmark sliding enabled for {len(semiIndices)} points (criterion: {methodLabel}).\n")
     else:
       self.LM.doGpa(self.BoasOption)
     self.LM.calcEigen()
@@ -2003,6 +2038,15 @@ class GPAWidget(ScriptedLoadableModuleWidget):
     try:
       os.makedirs(self.outputFolder)
       self.LM.writeOutData(self.outputFolder, self.files)
+      # slid landmarks of a surface-sliding run, one file per subject on its model
+      if getattr(self, '_surfaceSliding', None):
+        s = self._surfaceSliding
+        try:
+          written = logic.writeSlidLandmarks(self.inputFilePaths, s['physical'], s['includedIndices'],
+                                             s['semiIndices'], os.path.join(self.outputFolder, self.SLID_LANDMARKS_FOLDER))
+          self.ui.GPALogTextbox.insertPlainText(f"Slid landmarks written for {len(written)} subjects to {self.SLID_LANDMARKS_FOLDER}/\n")
+        except Exception as error:
+          self.ui.GPALogTextbox.insertPlainText(f"Writing the slid landmarks failed: {error}\n")
       # covariate table
       if getattr(self, 'factorTableNode', None):
         try:
@@ -2086,6 +2130,7 @@ class GPAWidget(ScriptedLoadableModuleWidget):
 
     # Reset semi-landmark differentiation state; both load paths repopulate it.
     self._slidingApplied = False
+    self._surfaceSliding = None
     self.landmarkTypeIncludedIndices = []
     self.landmarkTypeArray = []
 
@@ -2096,9 +2141,96 @@ class GPAWidget(ScriptedLoadableModuleWidget):
         camera.GetCamera().Zoom(1/self.widgetZoomFactor)
       self.widgetZoomFactor = 0
 
+  def _runSurfaceSliding(self, logic, modelsDir, semiIndices, slidingMethod, methodLabel):
+    """GPA with semi-landmarks slid on each subject's own model (gpa_lib.slideOnSurfaces:
+    tangent planes from the model normals, slid points projected back onto the model).
+    Models are matched to landmark files by name and read one at a time when the
+    sliding needs them, so memory does not grow with the number of subjects.
+    Stores the slid positions in self._surfaceSliding for writing with the outputs.
+    Returns False, after telling the user why, when the run cannot go ahead."""
+    log = self.ui.GPALogTextbox.insertPlainText
+    try:
+      modelPaths = logic.matchModelsToLandmarks(self.inputFilePaths, modelsDir)
+    except Exception as error:
+      slicer.util.messageBox(f"Surface sliding cannot start: the models do not match the landmark files.\n\n{error}")
+      log(f"Analysis stopped: the models in {modelsDir} do not match the landmark files.\n{error}\n")
+      return False
+    n = len(modelPaths)
+    maxIterations = 10   # gpa_lib.runGPAWithSliders default: a frame check plus up to 9 sliding passes
+    progress = slicer.util.createProgressDialog(
+      windowTitle="GPA surface sliding", labelText="Checking that semi-landmarks lie on their models...",
+      maximum=n * maxIterations, windowModality=qt.Qt.WindowModal)
+    loads = [0]
+    lastRefresh = [0.0]
+
+    def loaderFor(path):
+      def load():
+        stage, index = divmod(loads[0], n)
+        loads[0] += 1
+        # Refresh the dialog at most a few times a second: each refresh processes
+        # pending GUI events, which dominated the run time when done for every model.
+        now = time.monotonic()
+        if now - lastRefresh[0] > 0.25:
+          lastRefresh[0] = now
+          if stage == 0:
+            progress.labelText = f"Checking that semi-landmarks lie on their models: model {index + 1} of {n}"
+          else:
+            progress.labelText = f"Sliding iteration {stage}: model {index + 1} of {n}"
+          progress.value = min(loads[0], progress.maximum - 1)
+          slicer.app.processEvents()
+        if progress.wasCanceled:
+          raise _SurfaceSlidingCancelled()
+        return logic.readModelPolyData(path)
+      return load
+
+    def onIteration(iteration, _physical):
+      log(f"Surface sliding iteration {iteration} done.\n")
+      slicer.app.processEvents()
+
+    log(f"Surface-aware sliding: {n} models matched from {modelsDir}.\n")
+    surfaceResult = {}
+    failure = None
+    slicer.app.pauseRender()   # nothing to show until sliding ends; avoids re-rendering on every refresh
+    try:
+      self.LM.doGpa(self.BoasOption, semiLandmarkIndices=semiIndices, slidingMethod=slidingMethod,
+                    surfaces=[loaderFor(p) for p in modelPaths], keepSurfaces=False,
+                    iterCallback=onIteration, surfaceResult=surfaceResult)
+    except _SurfaceSlidingCancelled as cancelled:
+      failure = cancelled
+    except (ValueError, OSError) as error:
+      # e.g. semi-landmarks far from their model (wrong model or coordinate frame), unreadable model
+      failure = error
+    finally:
+      slicer.app.resumeRender()
+      progress.close()
+    if isinstance(failure, _SurfaceSlidingCancelled):
+      log("Analysis stopped: surface sliding was cancelled.\n")
+      return False
+    if failure is not None:
+      slicer.util.messageBox(f"Surface sliding stopped:\n\n{failure}")
+      log(f"Analysis stopped: surface sliding failed: {failure}\n")
+      return False
+
+    firstPositions, _defined, _descriptions = logic.readLandmarkFile(self.inputFilePaths[0])
+    excluded = {x - 1 for x in self.LMExclusionList}
+    self._surfaceSliding = {
+      'modelsDir': modelsDir,
+      'modelPaths': modelPaths,
+      'physical': surfaceResult['physical'],
+      'includedIndices': [j for j in range(len(firstPositions)) if j not in excluded],
+      'semiIndices': list(semiIndices),
+    }
+    history = surfaceResult.get('history', [])
+    log(f"Semi-landmark sliding on the models enabled for {len(semiIndices)} points "
+        f"(criterion: {methodLabel}; {len(history)} iterations).\n")
+    if history:
+      log(f"Mean semi-landmark movement in the last iteration: {history[-1][0]:.4g} (landmark units).\n")
+    return True
+
   def writeAnalysisLogFile(self, inputPath, outputPath, files):
     # generate log file
     [pointNumber, dim, subjectNumber] = self.LM.lmOrig.shape
+    surfaceSliding = getattr(self, '_surfaceSliding', None)
     if getattr(self, 'factorTableNode', None):
       covariatePath = "covariateTable.csv"
     else:
@@ -2123,6 +2255,8 @@ class GPAWidget(ScriptedLoadableModuleWidget):
         "PCScores": "pcScores.csv",
         "SemiLandmarks": self.landmarkTypeArray,
         "Sliding": bool(getattr(self, '_slidingApplied', False)),
+        "SlidingModelsPath": surfaceSliding['modelsDir'].replace("\\","/") if surfaceSliding else "",
+        "SlidLandmarks": self.SLID_LANDMARKS_FOLDER if surfaceSliding else "",
         "CovariatesFile": covariatePath
         }
       ]
@@ -3921,6 +4055,82 @@ class GPALogic(ScriptedLoadableModuleLogic):
       slicer.mrmlScene.RemoveNode(node)
     cache[key] = (np.array(positions, dtype=float), defined, descriptions)
     return cache[key]
+
+  # Model file types accepted for surface-aware sliding (read by Slicer's model reader).
+  SLIDING_MODEL_EXTENSIONS = ('.ply', '.vtk', '.vtp', '.stl', '.obj')
+  DATASET_MATCHER_REQUIREMENT = "dataset-matcher @ git+https://github.com/SlicerMorph/dataset-matcher.git"
+
+  def matchModelsToLandmarks(self, landmarkPaths, modelsDir):
+    """Pair each landmark file with the model of the same name in modelsDir
+    (A_J.mrk.json -> A_J.ply), using the dataset-matcher package.
+    Returns the model paths in the order of landmarkPaths. Raises ValueError with
+    a readable message when a landmark file has no model or more than one.
+    Extra models in the folder are allowed (the landmark selection may be a subset)."""
+    if not os.path.isdir(modelsDir):
+      raise ValueError(f"The models folder does not exist: {modelsDir}")
+    try:
+      import dataset_matcher
+    except ImportError:
+      slicer.packaging.pip_ensure([self.DATASET_MATCHER_REQUIREMENT], requester="GPA")
+    from dataset_matcher import list_files, match_report
+    models = list_files(modelsDir, list(self.SLIDING_MODEL_EXTENSIONS), natural=True)
+    report = match_report(landmarkPaths, models, name="models")
+    problems = []
+    if report.missing:
+      names = ", ".join(os.path.basename(p) for p in report.missing)
+      problems.append(f"No model found for {len(report.missing)} landmark file(s): {names}")
+    ambiguous = [a for a in report.ambiguous if a.primary is not None]
+    if ambiguous:
+      names = "; ".join(f"{a.key} ({', '.join(os.path.basename(c) for c in a.candidates)})" for a in ambiguous)
+      problems.append(f"More than one model matches {len(ambiguous)} landmark file(s): {names}")
+    if problems:
+      raise ValueError("\n".join(problems))
+    return list(report.ordered_secondary)
+
+  @staticmethod
+  def readModelPolyData(modelPath):
+    """Read a model file into a vtkPolyData in Slicer's RAS frame, with the same
+    reader as slicer.util.loadModel but without adding anything to the scene."""
+    storageNode = slicer.vtkMRMLModelStorageNode()
+    storageNode.SetFileName(modelPath)
+    modelNode = slicer.vtkMRMLModelNode()
+    if not storageNode.ReadData(modelNode) or modelNode.GetPolyData() is None:
+      raise OSError(f"Slicer could not read model file {modelPath}")
+    return modelNode.GetPolyData()
+
+  def writeSlidLandmarks(self, landmarkPaths, slidPositions, includedIndices, semiIndices, outputDir):
+    """Write one .mrk.json per subject into outputDir, named like its input file.
+    Each file is the subject's input landmark file with only the semi-landmark
+    positions replaced by their slid positions (Slicer RAS, on the subject's model);
+    labels, descriptions and all other points are kept as they were.
+      slidPositions   -- list of (p, 3) arrays (rows = includedIndices)
+      includedIndices -- 0-based input point index of each row
+      semiIndices     -- row indices of the semi-landmarks
+    Returns the list of written paths."""
+    os.makedirs(outputDir, exist_ok=True)
+    rows = list(semiIndices)
+    pointIndices = [includedIndices[row] for row in rows]
+    written = []
+    for filePath, positions in zip(landmarkPaths, slidPositions):
+      node = slicer.util.loadMarkups(filePath)
+      if node is None:
+        raise OSError(f"Slicer could not read landmark file {filePath}")
+      try:
+        points = slicer.util.arrayFromMarkupsControlPoints(node)
+        points[pointIndices] = np.asarray(positions)[rows]
+        slicer.util.updateMarkupsControlPointsFromArray(node, points)
+        baseName = os.path.basename(filePath)
+        for ending in ('.mrk.json', '.json', '.fcsv'):
+          if baseName.lower().endswith(ending):
+            baseName = baseName[:-len(ending)]
+            break
+        outPath = os.path.join(outputDir, baseName + '.mrk.json')
+        if not slicer.util.saveNode(node, outPath):
+          raise OSError(f"Could not write {outPath}")
+        written.append(outPath)
+      finally:
+        slicer.mrmlScene.RemoveNode(node)
+    return written
 
   def semiLandmarkIndicesForFile(self, filePath, extension=None):
     """Return the set of 0-based landmark indices designated 'Semi' in one

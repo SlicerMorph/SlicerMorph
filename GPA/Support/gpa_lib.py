@@ -772,7 +772,8 @@ def slideOnSurfaces(allLandmarkSets, surfaceIndices, surfaces, slidingMethod='BE
 def runGPAWithSliders(allLandmarkSets, surfaceIndices=None, curves=None,
                       slidingMethod='BE', rot_pts=None, max_iter=10, tol=1e-4,
                       doProjection=True, surfaces=None, tangentSource='mesh',
-                      projectToSurface=True):
+                      projectToSurface=True, keepSurfaces=True, checkFrame=True,
+                      iterCallback=None, surfaceResult=None):
     """Generalized Procrustes Analysis with sliding semilandmarks (geomorph gpagen).
 
     allLandmarkSets : (p, k, n) landmark array (modified copy is used).
@@ -785,6 +786,11 @@ def runGPAWithSliders(allLandmarkSets, surfaceIndices=None, curves=None,
                       slideOnSurfaces).  When given, sliding keeps the surface
                       semilandmarks on the meshes (tangentSource,
                       projectToSurface); curves are not supported on this path.
+    keepSurfaces, checkFrame, iterCallback : passed to slideOnSurfaces.
+    surfaceResult   : optional dict; on the surface path it is filled with the
+                      slideOnSurfaces result ('physical', 'iterations', 'history', ...),
+                      so callers can recover each specimen's slid points in its
+                      own frame.
     Returns (coords, meanShape) with coords shaped (p, k, n), matching runGPA.
     """
     A = np.asarray(allLandmarkSets, dtype=float)
@@ -809,7 +815,10 @@ def runGPAWithSliders(allLandmarkSets, surfaceIndices=None, curves=None,
         result = slideOnSurfaces(A, surf, surfaces, slidingMethod=slidingMethod,
                                  tangentSource=tangentSource,
                                  projectToSurface=projectToSurface, rot_pts=rot_pts,
-                                 max_iter=max_iter, tol=tol)
+                                 max_iter=max_iter, tol=tol, keepSurfaces=keepSurfaces,
+                                 checkFrame=checkFrame, iterCallback=iterCallback)
+        if surfaceResult is not None:
+            surfaceResult.update(result)
         coords = result['aligned']
     else:
         Yc = [_gm_center_scale(y) for y in Y]
@@ -838,10 +847,13 @@ def runGPAWithSliders(allLandmarkSets, surfaceIndices=None, curves=None,
         return outCoords, meanShapeOut
 
 
-def runGPA(allLandmarkSets, semiLandmarkIndices=None, slidingMethod='BE', curves=None):
+def runGPA(allLandmarkSets, semiLandmarkIndices=None, slidingMethod='BE', curves=None,
+           **surfaceOptions):
+  """surfaceOptions (surfaces, keepSurfaces, checkFrame, iterCallback,
+  surfaceResult) are passed to runGPAWithSliders and only apply when sliding."""
   if semiLandmarkIndices:
     return runGPAWithSliders(allLandmarkSets, surfaceIndices=semiLandmarkIndices,
-                             curves=curves, slidingMethod=slidingMethod)
+                             curves=curves, slidingMethod=slidingMethod, **surfaceOptions)
   i,j,k=allLandmarkSets.shape
   for index in range(k):
     landmarkSet=allLandmarkSets[:,:,index]

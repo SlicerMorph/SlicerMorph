@@ -93,6 +93,25 @@
             </item>
 
             <item row="7" column="0" colspan="3">
+              <widget class="QCheckBox" name="surfaceSlidingCheckBox">
+                <property name="text"><string>Keep semi-landmarks on the surface (needs models)</string></property>
+                <property name="toolTip"><string>If checked, semi-landmarks slide along each subject's own model surface and are projected back onto it after every sliding step. Requires a folder with one model per subject. If unchecked, sliding follows geomorph, with tangent planes estimated from neighboring landmarks (points can leave the surface).</string></property>
+              </widget>
+            </item>
+
+            <item row="8" column="0">
+              <widget class="QLabel" name="slidingModelsLabel">
+                <property name="text"><string>Models folder:</string></property>
+                <property name="toolTip"><string>Folder with one model per subject, named like its landmark file (A_J.mrk.json pairs with A_J.ply). Supported: .ply, .vtk, .vtp, .stl, .obj.</string></property>
+              </widget>
+            </item>
+            <item row="8" column="1" colspan="2">
+              <widget class="ctkPathLineEdit" name="slidingModelsPathLineEdit">
+                <property name="toolTip"><string>Folder with one model per subject, named like its landmark file (A_J.mrk.json pairs with A_J.ply). Supported: .ply, .vtk, .vtp, .stl, .obj.</string></property>
+              </widget>
+            </item>
+
+            <item row="9" column="0" colspan="3">
               <widget class="ctkCollapsibleGroupBox" name="loadCovariatesCollapsibleButton">
                 <property name="collapsed"><bool>true</bool></property>
                 <property name="title"><string>Covariate options</string></property>
@@ -142,7 +161,7 @@
               </widget>
             </item>
 
-            <item row="8" column="0" colspan="3">
+            <item row="10" column="0" colspan="3">
               <widget class="QPushButton" name="loadButton">
                 <property name="text"><string>Execute GPA + PCA</string></property>
                 <property name="enabled"><bool>false</bool></property>
@@ -150,7 +169,7 @@
               </widget>
             </item>
 
-            <item row="9" column="0" colspan="3">
+            <item row="11" column="0" colspan="3">
               <widget class="QPushButton" name="openResultsButton">
                 <property name="text"><string>View output files</string></property>
                 <property name="enabled"><bool>false</bool></property>
