@@ -393,6 +393,8 @@ class FastModelAlignWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.targetModelNode = self.ui.targetModelSelector.currentNode()
         # self.targetModelNode.GetDisplayNode().SetVisibility(False)
 
+        # tryWithErrorDisplay shows the error and then re-raises it, so on failure
+        # nothing below this block runs.
         try:
             with slicer.util.tryWithErrorDisplay(_("Subsampling failed."), waitCursor=True):
                 (

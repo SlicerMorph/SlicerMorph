@@ -530,6 +530,8 @@ class ALPACAWidget(_ALPACATemplatesWidget, ScriptedLoadableModuleWidget):
             False
         )
 
+        # tryWithErrorDisplay shows the error and then re-raises it, so on failure
+        # the inner except restores the models first and nothing below this block runs.
         try:
             with slicer.util.tryWithErrorDisplay("Subsampling failed.", waitCursor=True):
                 try:
