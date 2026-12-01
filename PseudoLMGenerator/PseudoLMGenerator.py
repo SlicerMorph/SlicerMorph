@@ -53,6 +53,11 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     """
   def onSelect(self):
     self.getPointNumberButton.enabled = bool ( self.modelSelector.currentNode() )
+    # release the cached visibility of a previously selected model
+    currentNode = self.modelSelector.currentNode()
+    if self.surfaceVisibilityKey is not None and (currentNode is None or currentNode.GetID() != self.surfaceVisibilityKey[0]):
+      self.surfaceVisibility = None
+      self.surfaceVisibilityKey = None
     self.onToggleModel()
 
   def setup(self):
@@ -117,6 +122,9 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     templateFormLayout.addRow("Ellipse", self.EllipseType)
     templateFormLayout.addRow("Sphere", self.SphereType)
     templateFormLayout.addRow("External shell (Poisson-disk)", self.ExternalShellType)
+    if not (hasattr(vtk, 'vtkPoissonDiskSampler') and hasattr(vtk, 'vtkHardwareSelector')):
+      self.ExternalShellType.enabled = False
+      self.ExternalShellType.setToolTip("Not available: this version of Slicer lacks vtkPoissonDiskSampler. Use a newer Slicer.")
 
     #
     # Symmetrize the template
@@ -215,14 +223,17 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
 
 
 
-    # connections
-    self.modelSelector.connect('currentNodeChanged(vtkMRMLNode*)', self.onSelect)
-    for templateTypeButton in [self.OriginalType, self.EllipseType, self.SphereType, self.ExternalShellType]:
-      templateTypeButton.connect('toggled(bool)', self.onToggleModel)
     # the surface visibility is slow to compute and independent of the spacing
     # and minimum openness, so it is kept for reuse while those are tuned
     self.surfaceVisibility = None
     self.surfaceVisibilityKey = None
+
+    # connections
+    self.modelSelector.connect('currentNodeChanged(vtkMRMLNode*)', self.onSelect)
+    for templateTypeButton in [self.OriginalType, self.EllipseType, self.SphereType, self.ExternalShellType]:
+      templateTypeButton.connect('toggled(bool)', self.onToggleModel)
+    for shellParameter in [self.spacingTolerance, self.minimumOpenness]:
+      shellParameter.connect('valueChanged(double)', self.onShellParameterChanged)
     self.getPointNumberButton.connect('clicked(bool)', self.onGetPointNumberButton)
     self.applySphereButton.connect('clicked(bool)', self.onApplySphereButton)
     self.projectPointsButton.connect('clicked(bool)', self.onProjectPointsButton)
@@ -246,12 +257,22 @@ class PseudoLMGeneratorWidget(ScriptedLoadableModuleWidget):
     self.projectPointsButton.enabled = False
     self.cleanButton.enabled = False
 
+  def onShellParameterChanged(self):
+    # In external shell mode the points are made at "Get subsample number" with
+    # the spacing and openness at that time; after a change, require a rerun so
+    # stale points cannot be turned into landmarks.
+    if self.ExternalShellType.isChecked():
+      self.applySphereButton.enabled = False
+      self.cleanButton.enabled = False
+
   def getSurfaceVisibility(self, modelNode):
     # Compute the surface visibility of the model, or reuse the one computed for
-    # the same, unmodified model.
+    # the same, unmodified model. The key holds the polydata object itself (not
+    # its id), so a replaced polydata can never match a stale entry.
     polyData = modelNode.GetPolyData()
-    key = (modelNode.GetID(), polyData.GetMTime() if polyData else None)
-    if self.surfaceVisibility is not None and self.surfaceVisibilityKey == key:
+    key = (modelNode.GetID(), polyData, polyData.GetMTime() if polyData else None)
+    if self.surfaceVisibility is not None and self.surfaceVisibilityKey[0] == key[0] \
+        and self.surfaceVisibilityKey[1] is key[1] and self.surfaceVisibilityKey[2] == key[2]:
       return self.surfaceVisibility
     progressDialog = slicer.util.createProgressDialog(labelText="Finding the external surface of the model...", windowTitle="External shell", maximum=100)
     def updateProgress(done, total):
@@ -877,14 +898,17 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
     surface, vertices, triangles, areas = self._triangulate(polyData)
     viewCounts, pixelSize = self._countTriangleViews(surface, viewCount, renderSize, progressCallback)
     viewFraction = viewCounts / float(viewCount)
-    seen = viewCounts > 0
+    if not viewCounts.any():
+      raise RuntimeError("Off-screen rendering found no visible surface. 3D rendering (OpenGL) may not be available in this session.")
+    centroids = vertices[triangles].mean(axis=1)
+    finite = np.isfinite(centroids).all(axis=1)
+    seen = (viewCounts > 0) & finite
     openness = np.zeros(len(triangles))
     if seen.any():
-      centroids = vertices[triangles].mean(axis=1)
       # A visible triangle smaller than a pixel can be missed in every view, so
       # an unseen triangle within 1.5 pixels of a seen one is treated as seen.
       reachable = seen.copy()
-      unseen = np.flatnonzero(~seen)
+      unseen = np.flatnonzero(~seen & finite)
       if len(unseen):
         distances, _ = cKDTree(centroids[seen]).query(centroids[unseen], distance_upper_bound=1.5 * pixelSize)
         reachable[unseen[np.isfinite(distances)]] = True
@@ -894,9 +918,9 @@ class PseudoLMGeneratorLogic(ScriptedLoadableModuleLogic):
       # a neighborhood of about +/-0.7% of the model size, computed on a voxel
       # grid of 1/150 of the diagonal.
       from scipy.ndimage import uniform_filter
-      voxelSize = polyData.GetLength() / 150.0
-      origin = vertices.min(axis=0)
-      voxel = np.floor((centroids - origin) / voxelSize).astype(np.int64)
+      origin = centroids[finite].min(axis=0)
+      voxelSize = max(np.linalg.norm(centroids[finite].max(axis=0) - origin), np.finfo(float).tiny) / 150.0
+      voxel = np.floor((np.where(finite[:, None], centroids, origin) - origin) / voxelSize).astype(np.int64)
       gridShape = tuple(voxel.max(axis=0) + 1)
       flatVoxel = np.ravel_multi_index(voxel.T, gridShape)
       weights = np.where(seen, areas, 0.0)
