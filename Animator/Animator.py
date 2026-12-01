@@ -74,8 +74,12 @@ class CameraRotationAction(AnimatorAction):
     return False
 
   def defaultAction(self):
-    threeDView = primaryThreeDWidget().threeDView()
-    animatedCamera = threeDView.cameraNode()
+    threeDWidget = primaryThreeDWidget()
+    threeDView = threeDWidget.threeDView() if threeDWidget else None
+    animatedCamera = threeDView.cameraNode() if threeDView else None
+    if animatedCamera is None:
+      logging.error("CameraRotationAction: no 3D view / camera available")
+      return None
     referenceCamera = slicer.mrmlScene.AddNewNodeByClass('vtkMRMLCameraNode')
     referenceCamera.SetName('referenceCamera')
     referenceCamera.GetCamera().DeepCopy(animatedCamera.GetCamera())

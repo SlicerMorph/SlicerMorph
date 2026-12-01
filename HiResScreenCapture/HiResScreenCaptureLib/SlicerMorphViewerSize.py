@@ -66,6 +66,15 @@ def snap_to_codec_size(width, height, multiple=16):
     return snapped_w, snapped_h, drift_percent
 
 
+def _viewNumberSortKey(viewNode):
+    """Sort 3D view nodes by view number (1, 2, ..., 10), not as strings.
+
+    Views whose layout name is not a number sort after numbered ones.
+    """
+    name = viewNode.GetLayoutName() or ""
+    return (0, int(name), "") if name.isdigit() else (1, 0, name)
+
+
 # ---------------------------------------------------------------------------
 # Viewer size controller widget
 # ---------------------------------------------------------------------------
@@ -101,6 +110,7 @@ class ViewerSizeController(qt.QWidget):
         self._viewerIsUndocked = False
         self._originalLayout = None
         self._threeDWidget = None
+        self._preferredViewNodeID = None
         self._timerUpdatingSize = False
         self._lastReportedSize = (0, 0)
 
@@ -113,6 +123,7 @@ class ViewerSizeController(qt.QWidget):
         self.viewerComboBox.toolTip = "Select which 3D viewer to undock"
         self.viewerComboBox.setMaximumWidth(200)
         layout.addRow("3D Viewer:", self.viewerComboBox)
+        self.viewerComboBox.currentIndexChanged.connect(self._onViewerComboBoxChanged)
 
         # Undock / Redock buttons stacked vertically
         buttonVBox = qt.QVBoxLayout()
@@ -360,40 +371,53 @@ class ViewerSizeController(qt.QWidget):
         layoutManager = slicer.app.layoutManager()
         if not layoutManager:
             return
-        # Each item stores its view node ID, and the selection is remembered
-        # by that ID rather than by row. Only views shown in the current
+        # While a viewer is undocked, the layout switches Slicer makes
+        # (undock, redock) would rebuild the list around a missing view.
+        # The undocked widget is held directly, so leave the list alone;
+        # _redock repopulates once the layout is restored.
+        if self._viewerIsUndocked:
+            return
+        # Each item stores its view node ID. Only views shown in the current
         # layout are listed: Slicer keeps the widgets of views from earlier
         # layouts (e.g. View2/View3 after leaving a triple-3D layout), and
         # those are hidden, so they must not be offered or picked.
-        currentID = self._selectedViewNodeID()
         nodes = []
         for i in range(layoutManager.threeDViewCount):
             node = layoutManager.threeDWidget(i).mrmlViewNode()
             if node is not None and node.IsMappedInLayout():
                 nodes.append(node)
         # Widget order is not stable across sessions; list by view number.
-        nodes.sort(key=lambda n: n.GetLayoutName() or "")
+        nodes.sort(key=_viewNumberSortKey)
         self.viewerComboBox.blockSignals(True)
-        self.viewerComboBox.clear()
-        restoreIndex = -1
-        view1Index = -1
-        for node in nodes:
-            row = self.viewerComboBox.count
-            name = node.GetName() or f"3D View {node.GetLayoutName()}"
-            self.viewerComboBox.addItem(name, node.GetID())
-            if currentID and node.GetID() == currentID:
-                restoreIndex = row
-            if node.GetLayoutName() == "1":
-                view1Index = row
-        # Keep the user's choice if that view still exists; otherwise
-        # default to View 1, where data is normally loaded (#452).
-        if restoreIndex >= 0:
-            self.viewerComboBox.currentIndex = restoreIndex
-        elif view1Index >= 0:
-            self.viewerComboBox.currentIndex = view1Index
-        elif self.viewerComboBox.count > 0:
-            self.viewerComboBox.currentIndex = 0
-        self.viewerComboBox.blockSignals(False)
+        try:
+            self.viewerComboBox.clear()
+            preferredIndex = -1
+            view1Index = -1
+            for node in nodes:
+                row = self.viewerComboBox.count
+                name = node.GetName() or f"3D View {node.GetLayoutName()}"
+                self.viewerComboBox.addItem(name, node.GetID())
+                if self._preferredViewNodeID and node.GetID() == self._preferredViewNodeID:
+                    preferredIndex = row
+                if node.GetLayoutName() == "1":
+                    view1Index = row
+            # Use the view the user picked if it is shown; otherwise
+            # default to View 1, where data is normally loaded (#452).
+            if preferredIndex >= 0:
+                self.viewerComboBox.currentIndex = preferredIndex
+            elif view1Index >= 0:
+                self.viewerComboBox.currentIndex = view1Index
+            elif self.viewerComboBox.count > 0:
+                self.viewerComboBox.currentIndex = 0
+        finally:
+            self.viewerComboBox.blockSignals(False)
+
+    def _onViewerComboBoxChanged(self, index):
+        # Only fires for user (or external) changes: repopulation blocks
+        # signals, so the fallback to View 1 never overwrites the choice.
+        viewNodeID = self.viewerComboBox.itemData(index) if index >= 0 else None
+        if viewNodeID:
+            self._preferredViewNodeID = viewNodeID
 
     def _selectedViewNodeID(self):
         index = self.viewerComboBox.currentIndex
@@ -437,3 +461,4 @@ class ViewerSizeController(qt.QWidget):
             layoutManager.layout = self._originalLayout
         self._viewerIsUndocked = False
         self._threeDWidget = None
+        self._populateViewerComboBox()
