@@ -17,6 +17,10 @@ This section of the module runs the GPA and PCA analysis on a directory of landm
 
 * __Sliding criterion:__ Enabled only when sliding is on. Selects what the sliding step minimizes: __Bending energy__ minimizes the thin-plate-spline bending energy relative to the mean shape (this is the default, and corresponds to `ProcD = FALSE` in geomorph), or __Procrustes distance__ slides points to minimize the Procrustes distance to the mean shape (`ProcD = TRUE`).
 
+* __Keep semi-landmarks on the surface (needs models):__ Enabled only when sliding is on. If checked, each subject's semi-landmarks slide on that subject's own model: the tangent plane at each point comes from the model's surface normal, and after every sliding step the slid points are projected back onto the model (Gunz et al. 2005). If unchecked, sliding follows geomorph, where tangent planes are estimated from neighboring landmarks and slid points can leave the surface.
+
+* __Models folder:__ Enabled only when __Keep semi-landmarks on the surface__ is checked, and required then. The folder must hold one model per subject, named like its landmark file (`A_J.mrk.json` pairs with `A_J.ply`; `.ply`, `.vtk`, `.vtp`, `.stl` and `.obj` are read). Names must match exactly, including letter case. If a landmark file has no model, or more than one, the analysis stops and lists them; extra models in the folder are ignored. Models must be in the same coordinate frame as the landmarks (as when the landmarks were placed on those models in Slicer); if the semi-landmarks lie far from their models, the analysis stops with a message. Models are read one at a time as the sliding needs them, so large samples do not need to fit in memory. The slid landmarks are saved in a `slid_landmarks` folder inside the output folder, one `.mrk.json` file per subject with the same name as its input file (`.fcsv` inputs are also saved as `.mrk.json`). Each file is the input file with only the semi-landmark positions replaced by their slid positions on the subject's model; fixed and excluded landmarks, labels and descriptions are unchanged.
+
 * __Execute GPA + PCA:__ Initiates the GPA and also calculates the major axis of shape variaiton using PCA decomposition. PCA may take up to few minutes for large datasets.
 
 * __View Output Folder:__ Pops up a file browser and shows the contents of specified output folder.
@@ -103,6 +107,9 @@ test data, for both criteria. Full attribution, the list of ported routines, and
 method references (Bookstein 1997; Gunz et al. 2005; Rohlf 2010) are documented in the header of
 `GPA/Support/gpa_lib.py`. geomorph is distributed under the GPL; please cite geomorph alongside
 SlicerMorph if you use this option.
+
+Sliding on the models (__Keep semi-landmarks on the surface__) is SlicerMorph code, not part of
+the geomorph port. With the surface option off, sliding is the geomorph port unchanged.
 
 ### LIMITATIONS
 By design, this module slides *surface* semi-landmarks only. Sliding along curves is a deliberate

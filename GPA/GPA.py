@@ -2197,8 +2197,10 @@ class GPAWidget(ScriptedLoadableModuleWidget):
                     iterCallback=onIteration, surfaceResult=surfaceResult)
     except _SurfaceSlidingCancelled as cancelled:
       failure = cancelled
-    except (ValueError, OSError) as error:
-      # e.g. semi-landmarks far from their model (wrong model or coordinate frame), unreadable model
+    except Exception as error:
+      # e.g. semi-landmarks far from their model (wrong model or coordinate frame), unreadable
+      # or degenerate model: report every failure the same way
+      logging.exception("GPA surface sliding failed")
       failure = error
     finally:
       slicer.app.resumeRender()
@@ -4107,6 +4109,8 @@ class GPALogic(ScriptedLoadableModuleLogic):
       includedIndices -- 0-based input point index of each row
       semiIndices     -- row indices of the semi-landmarks
     Returns the list of written paths."""
+    if len(landmarkPaths) != len(slidPositions):
+      raise ValueError(f"{len(landmarkPaths)} landmark files but {len(slidPositions)} slid configurations.")
     os.makedirs(outputDir, exist_ok=True)
     rows = list(semiIndices)
     pointIndices = [includedIndices[row] for row in rows]
