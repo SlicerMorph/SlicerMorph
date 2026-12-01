@@ -1179,6 +1179,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
       if ask and not self.confirmLeaveTransferSpecimen():
         return None
       qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+      slicer.app.pauseRender()   # draw the specimen only once it is framed the way the previous one was
       try:
         viewDirections = self.viewDirections()   # loading data into an empty scene resets the cameras
         self.closeTransferSpecimen()
@@ -1233,6 +1234,7 @@ class PlaceLandmarkGridWidget(ScriptedLoadableModuleWidget, VTKObservationMixin)
         status = "error"
         notes = [str(e)]
       finally:
+        slicer.app.resumeRender()
         qt.QApplication.restoreOverrideCursor()
       self.transferOpenStatus = (status, notes)
       self.refreshTransferTable()
