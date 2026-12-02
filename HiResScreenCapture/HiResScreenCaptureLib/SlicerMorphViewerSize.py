@@ -215,6 +215,15 @@ class ViewerSizeController(qt.QWidget):
         """Return the currently undocked 3D widget, or None."""
         return self._threeDWidget if self._viewerIsUndocked else None
 
+    def selectedThreeDWidget(self):
+        """Return the 3D widget the user chose: the undocked one while a
+        viewer is undocked, otherwise the one picked in the combo box.
+        Returns None if no 3D view is shown.
+        """
+        if self._viewerIsUndocked and self._threeDWidget:
+            return self._threeDWidget
+        return self._selectedThreeDWidget()
+
     def lockedSize(self):
         """Return the pinned ``(width, height)`` or ``None`` if not locked."""
         if self._viewerSizeLocked and self._pinnedWidth and self._pinnedHeight:
@@ -337,9 +346,7 @@ class ViewerSizeController(qt.QWidget):
 
     def _currentTrackedWidget(self):
         """Return the 3D widget whose live size we should track."""
-        if self._viewerIsUndocked and self._threeDWidget:
-            return self._threeDWidget
-        return self._selectedThreeDWidget()
+        return self.selectedThreeDWidget()
 
     def _tickSizeUpdate(self):
         """Periodic update of the spinboxes and emission of sizeChanged."""

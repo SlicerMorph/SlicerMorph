@@ -253,6 +253,11 @@ class HiResScreenCaptureWidget(ScriptedLoadableModuleWidget):
         # Push the controller's pinned/undocked state into the logic.
         self.logic.viewerIsUndocked = self.viewerSizeController.isUndocked()
         self.logic.threeDWidget = self.viewerSizeController.threeDWidget()
+        # Capture the 3D view chosen in the viewer combo box, also when it
+        # is not undocked (threeDWidget(0) can be any view, #452).
+        selectedWidget = self.viewerSizeController.selectedThreeDWidget()
+        selectedViewNode = selectedWidget.mrmlViewNode() if selectedWidget else None
+        self.logic.captureViewNodeID = selectedViewNode.GetID() if selectedViewNode else None
         locked = self.viewerSizeController.lockedSize()
         if locked:
             self.logic.pinnedViewerWidth, self.logic.pinnedViewerHeight = locked
@@ -291,6 +296,9 @@ class HiResScreenCaptureLogic(ScriptedLoadableModuleLogic):
         self.viewerIsUndocked = False
         self.originalLayout = None
         self.threeDWidget = None
+        # View node of the 3D view to capture when no viewer is undocked.
+        # None falls back to the first 3D view.
+        self.captureViewNodeID = None
         self.removeBackground = False
 
     def setResolutionFactor(self, resolutionFactor: int) -> None:
@@ -357,96 +365,116 @@ class HiResScreenCaptureLogic(ScriptedLoadableModuleLogic):
                 threeDWidget = self.threeDWidget
                 print("Using already undocked 3D viewer")
             else:
-                threeDWidget = layoutManager.threeDWidget(0)
+                threeDWidget = None
+                viewNode = (slicer.mrmlScene.GetNodeByID(self.captureViewNodeID)
+                            if self.captureViewNodeID else None)
+                if viewNode is not None:
+                    threeDWidget = layoutManager.viewWidget(viewNode)
+                if threeDWidget is None:
+                    threeDWidget = layoutManager.threeDWidget(0)
                 threeDWidget.setParent(None)
                 threeDWidget.show()
 
-            # Capture current viewer dimensions (or use pinned size if set)
             originalSize = threeDWidget.size
-            if self.pinnedViewerWidth and self.pinnedViewerHeight:
-                threeDWidget.resize(qt.QSize(self.pinnedViewerWidth, self.pinnedViewerHeight))
-                slicer.app.processEvents()
-                captureWidth = self.pinnedViewerWidth
-                captureHeight = self.pinnedViewerHeight
-            else:
-                captureWidth = originalSize.width()
-                captureHeight = originalSize.height()
-            self.customViewerWidth = captureWidth
-            self.customViewerHeight = captureHeight
-            print("Capture size:", captureWidth, "x", captureHeight)
+            view = threeDWidget.threeDView()
+            viewSize = qt.QSize(view.width, view.height)
+            # Hide the view's title bar (pin, view name, buttons) so only the
+            # rendered view is captured. Restored in the finally block.
+            controller = threeDWidget.threeDController()
+            controllerWasVisible = controller.visible
+            controller.visible = False
+            try:
+                # Capture current viewer dimensions (or use pinned size if set)
+                if self.pinnedViewerWidth and self.pinnedViewerHeight:
+                    threeDWidget.resize(qt.QSize(self.pinnedViewerWidth, self.pinnedViewerHeight))
+                    slicer.app.processEvents()
+                    captureWidth = self.pinnedViewerWidth
+                    captureHeight = self.pinnedViewerHeight
+                else:
+                    # Without a pinned size, keep the size of the view as the
+                    # user sees it (the widget size would include the bar).
+                    captureWidth = viewSize.width()
+                    captureHeight = viewSize.height()
+                    threeDWidget.resize(viewSize)
+                    slicer.app.processEvents()
+                self.customViewerWidth = captureWidth
+                self.customViewerHeight = captureHeight
+                print("Capture size:", captureWidth, "x", captureHeight)
 
-            viewNode = threeDWidget.mrmlViewNode()
-            originalScaleFactor = viewNode.GetScreenScaleFactor()
-            print("Original Screen Scale Factor:", originalScaleFactor)
+                viewNode = threeDWidget.mrmlViewNode()
+                originalScaleFactor = viewNode.GetScreenScaleFactor()
+                print("Original Screen Scale Factor:", originalScaleFactor)
 
-            # Scale BOTH the widget size AND the screen scale factor for true high-res rendering
-            viewNode.SetScreenScaleFactor(originalScaleFactor * self.currentScaleFactor)
+                # Scale BOTH the widget size AND the screen scale factor for true high-res rendering
+                viewNode.SetScreenScaleFactor(originalScaleFactor * self.currentScaleFactor)
 
-            scaledWidth = int(captureWidth * self.currentScaleFactor)
-            scaledHeight = int(captureHeight * self.currentScaleFactor)
-            threeDWidget.size = qt.QSize(scaledWidth, scaledHeight)
-            print("Scaled image size:", scaledWidth, "x", scaledHeight)
-            print("Updated Screen Scale Factor:", viewNode.GetScreenScaleFactor())
+                scaledWidth = int(captureWidth * self.currentScaleFactor)
+                scaledHeight = int(captureHeight * self.currentScaleFactor)
+                threeDWidget.size = qt.QSize(scaledWidth, scaledHeight)
+                print("Scaled image size:", scaledWidth, "x", scaledHeight)
+                print("Updated Screen Scale Factor:", viewNode.GetScreenScaleFactor())
 
-            if self.removeBackground:
-                # Use the VTK rendering pipeline to capture with a transparent background
-                view = threeDWidget.threeDView()
-                renderWindow = view.renderWindow()
+                if self.removeBackground:
+                    # Use the VTK rendering pipeline to capture with a transparent background
+                    view = threeDWidget.threeDView()
+                    renderWindow = view.renderWindow()
 
-                # Save state for all renderers
-                renderers = renderWindow.GetRenderers()
-                rendererStates = []
-                renderers.InitTraversal()
-                renderer = renderers.GetNextItem()
-                while renderer:
-                    rendererStates.append({
-                        'renderer': renderer,
-                        'background': renderer.GetBackground(),
-                        'background2': renderer.GetBackground2(),
-                        'gradientBackground': renderer.GetGradientBackground(),
-                        'backgroundAlpha': renderer.GetBackgroundAlpha(),
-                    })
-                    renderer.SetBackground(0, 0, 0)
-                    renderer.SetBackground2(0, 0, 0)
-                    renderer.SetGradientBackground(False)
-                    renderer.SetBackgroundAlpha(0.0)
+                    # Save state for all renderers
+                    renderers = renderWindow.GetRenderers()
+                    rendererStates = []
+                    renderers.InitTraversal()
                     renderer = renderers.GetNextItem()
+                    while renderer:
+                        rendererStates.append({
+                            'renderer': renderer,
+                            'background': renderer.GetBackground(),
+                            'background2': renderer.GetBackground2(),
+                            'gradientBackground': renderer.GetGradientBackground(),
+                            'backgroundAlpha': renderer.GetBackgroundAlpha(),
+                        })
+                        renderer.SetBackground(0, 0, 0)
+                        renderer.SetBackground2(0, 0, 0)
+                        renderer.SetGradientBackground(False)
+                        renderer.SetBackgroundAlpha(0.0)
+                        renderer = renderers.GetNextItem()
 
-                # Enable alpha bit planes for transparent rendering
-                originalAlphaBitPlanes = renderWindow.GetAlphaBitPlanes()
-                renderWindow.SetAlphaBitPlanes(1)
-                renderWindow.Render()
+                    # Enable alpha bit planes for transparent rendering
+                    originalAlphaBitPlanes = renderWindow.GetAlphaBitPlanes()
+                    renderWindow.SetAlphaBitPlanes(1)
+                    renderWindow.Render()
 
-                # Capture the view with an RGBA buffer
-                wti = vtk.vtkWindowToImageFilter()
-                wti.SetInput(renderWindow)
-                wti.SetInputBufferTypeToRGBA()
-                wti.ReadFrontBufferOff()
-                wti.Update()
+                    # Capture the view with an RGBA buffer
+                    wti = vtk.vtkWindowToImageFilter()
+                    wti.SetInput(renderWindow)
+                    wti.SetInputBufferTypeToRGBA()
+                    wti.ReadFrontBufferOff()
+                    wti.Update()
 
-                writer = vtk.vtkPNGWriter()
-                writer.SetFileName(self.outputPath)
-                writer.SetInputConnection(wti.GetOutputPort())
-                writer.Write()
-                print(f"Transparent screenshot saved to: {self.outputPath}")
+                    writer = vtk.vtkPNGWriter()
+                    writer.SetFileName(self.outputPath)
+                    writer.SetInputConnection(wti.GetOutputPort())
+                    writer.Write()
+                    print(f"Transparent screenshot saved to: {self.outputPath}")
 
-                # Restore all renderer background settings
-                for state in rendererStates:
-                    r = state['renderer']
-                    r.SetBackground(*state['background'])
-                    r.SetBackground2(*state['background2'])
-                    r.SetGradientBackground(state['gradientBackground'])
-                    r.SetBackgroundAlpha(state['backgroundAlpha'])
-                renderWindow.SetAlphaBitPlanes(originalAlphaBitPlanes)
-                renderWindow.Render()
-            else:
-                # Capture the view
-                threeDWidget.grab().save(self.outputPath)
-                print(f"Screenshot saved to: {self.outputPath}")
+                    # Restore all renderer background settings
+                    for state in rendererStates:
+                        r = state['renderer']
+                        r.SetBackground(*state['background'])
+                        r.SetBackground2(*state['background2'])
+                        r.SetGradientBackground(state['gradientBackground'])
+                        r.SetBackgroundAlpha(state['backgroundAlpha'])
+                    renderWindow.SetAlphaBitPlanes(originalAlphaBitPlanes)
+                    renderWindow.Render()
+                else:
+                    # Capture the view
+                    threeDWidget.grab().save(self.outputPath)
+                    print(f"Screenshot saved to: {self.outputPath}")
 
-            # Restore original scale factor and size
-            viewNode.SetScreenScaleFactor(originalScaleFactor)
-            threeDWidget.size = originalSize
+                # Restore original scale factor and size
+                viewNode.SetScreenScaleFactor(originalScaleFactor)
+                threeDWidget.size = originalSize
+            finally:
+                controller.visible = controllerWasVisible
 
             # Dock the viewer back only if it wasn't already undocked
             if not wasAlreadyUndocked:

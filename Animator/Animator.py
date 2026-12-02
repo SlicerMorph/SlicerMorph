@@ -34,6 +34,50 @@ def primaryThreeDWidget():
   return firstShown or layoutManager.threeDWidget(0)
 
 
+# The Animator widget's viewer-size controller (from HiResScreenCapture).
+# Actions use it to find the 3D view chosen in "Output Viewer Setup", which
+# is the view that gets recorded.
+_viewerSizeController = None
+
+
+def animatorThreeDWidget():
+  """Return the 3D widget the animation drives and records.
+
+  This is the viewer chosen in the Animator's "Output Viewer Setup" (the
+  undocked one, if undocked). Without the Animator widget, fall back to
+  primaryThreeDWidget(). Returns None if there is no 3D view at all.
+  """
+  if _viewerSizeController is not None:
+    try:
+      widget = _viewerSizeController.selectedThreeDWidget()
+    except Exception:
+      widget = None
+    if widget is not None:
+      return widget
+  return primaryThreeDWidget()
+
+
+def threeDWidgetForCamera(cameraNodeID):
+  """Return the 3D widget whose active camera is cameraNodeID, or None."""
+  layoutManager = slicer.app.layoutManager()
+  if not layoutManager or not cameraNodeID:
+    return None
+  for i in range(layoutManager.threeDViewCount):
+    widget = layoutManager.threeDWidget(i)
+    cameraNode = widget.threeDView().cameraNode()
+    if cameraNode is not None and cameraNode.GetID() == cameraNodeID:
+      return widget
+  return None
+
+
+def _viewLabel(widget, cameraNodeID=None):
+  """Name of a 3D view for messages, e.g. 'View1'."""
+  viewNode = widget.mrmlViewNode() if widget else None
+  if viewNode is not None:
+    return viewNode.GetName()
+  return f"camera {cameraNodeID}" if cameraNodeID else "no view"
+
+
 #
 # action classes
 #
@@ -74,7 +118,7 @@ class CameraRotationAction(AnimatorAction):
     return False
 
   def defaultAction(self):
-    threeDWidget = primaryThreeDWidget()
+    threeDWidget = animatorThreeDWidget()
     threeDView = threeDWidget.threeDView() if threeDWidget else None
     animatedCamera = threeDView.cameraNode() if threeDView else None
     if animatedCamera is None:
@@ -772,7 +816,7 @@ class SceneSnapshotAction(AnimatorAction):
     return False
 
   def defaultAction(self):
-    threeDWidget = primaryThreeDWidget()
+    threeDWidget = animatorThreeDWidget()
     threeDView = threeDWidget.threeDView() if threeDWidget else None
     cameraNode = threeDView.cameraNode() if threeDView else None
     if cameraNode is None:
@@ -869,8 +913,13 @@ class SceneSnapshotAction(AnimatorAction):
     self.cameraSelector.showChildNodeTypes = True
     self.cameraSelector.setMRMLScene(slicer.mrmlScene)
     self.cameraSelector.currentNodeID = action.get('animatedCameraID', '')
+    # Read-only: capturing a snapshot always switches the timeline to the
+    # camera of the 3D viewer chosen in "Output Viewer Setup", so a manual
+    # choice here would be overwritten.
+    self.cameraSelector.enabled = False
     self.cameraSelector.setToolTip(
-      "Camera that the snapshot timeline drives.")
+      "Camera that the snapshot timeline drives: the camera of the 3D "
+      "viewer chosen in Output Viewer Setup, set when you capture a snapshot.")
     advancedForm.addRow("Animated camera", self.cameraSelector)
 
     self.vpSelector = slicer.qMRMLNodeComboBox()
@@ -889,9 +938,13 @@ class SceneSnapshotAction(AnimatorAction):
 
     layout.addRow(advanced)
 
-    # The actual timeline editor
-    threeDWidget = primaryThreeDWidget()
-    threeDView = threeDWidget.threeDView() if threeDWidget else None
+    # The actual timeline editor. It asks for the chosen viewer at capture
+    # time, so changing the viewer while the editor is open is honored.
+    def chosenThreeDView():
+      threeDWidget = animatorThreeDWidget()
+      return threeDWidget.threeDView() if threeDWidget else None
+    def onCameraChanged(cameraNodeID):
+      self.cameraSelector.currentNodeID = cameraNodeID
     from AnimatorLib.SnapshotTimelineWidget import SnapshotTimelineWidget
     # When the editor is opened non-modal, AnimatorActionsGUI will set
     # self.onChanged to a callback that persists the action to the
@@ -901,10 +954,11 @@ class SceneSnapshotAction(AnimatorAction):
     onMasterDurationChanged = getattr(self, 'setMasterDuration', None)
     self._timelineWidget = SnapshotTimelineWidget(
       action=action,
-      threeDView=threeDView,
+      threeDView=chosenThreeDView,
       onChanged=persistCallback,
       masterDuration=masterDuration,
       onMasterDurationChanged=onMasterDurationChanged,
+      onCameraChanged=onCameraChanged,
     )
     layout.addRow(self._timelineWidget)
 
@@ -1039,6 +1093,9 @@ class AnimatorWidget(ScriptedLoadableModuleWidget):
       self.viewerSizeController = None
       viewerSetupFormLayout.addRow(qt.QLabel(
         "<b>Error:</b> HiResScreenCapture module is required for viewer size control."))
+    # Let actions find the chosen viewer (see animatorThreeDWidget).
+    global _viewerSizeController
+    _viewerSizeController = self.viewerSizeController
 
     self.snapButton = qt.QPushButton("Snap to codec-safe size")
     self.snapButton.toolTip = (
@@ -1149,7 +1206,10 @@ class AnimatorWidget(ScriptedLoadableModuleWidget):
 
   def cleanup(self):
     self.removeSequenceBrowserObserver()
+    global _viewerSizeController
     if getattr(self, "viewerSizeController", None) is not None:
+      if _viewerSizeController is self.viewerSizeController:
+        _viewerSizeController = None
       self.viewerSizeController.cleanup()
 
   def onSelect(self):
@@ -1317,6 +1377,68 @@ class AnimatorWidget(ScriptedLoadableModuleWidget):
     if result == qt.QMessageBox.Yes:
       self.viewerSizeController.pinSize(snap_w, snap_h)
 
+  def _confirmAnimatedCameras(self, threeDWidget):
+    """Make sure the animation moves the camera of the recorded view.
+
+    An action keeps the camera it was created with. If that is another
+    view's camera (e.g. the action was made before the user chose a
+    different viewer), the recorded view would not move at all. Offer to
+    switch such actions to the recorded view's camera.
+
+    Returns False if the user cancels the export.
+    """
+    animationNode = self.animationSelector.currentNode()
+    recordedCamera = threeDWidget.threeDView().cameraNode()
+    if animationNode is None or recordedCamera is None:
+      return True
+    recordedCameraID = recordedCamera.GetID()
+    mismatched = [
+      action for action in self.logic.getActions(animationNode).values()
+      if action.get('animatedCameraID')
+      and action['animatedCameraID'] != recordedCameraID]
+    if not mismatched:
+      return True
+
+    recordedName = _viewLabel(threeDWidget)
+    otherNames = sorted({
+      _viewLabel(threeDWidgetForCamera(action['animatedCameraID']),
+                 action['animatedCameraID'])
+      for action in mismatched})
+    msg = (
+      f"The animation moves the camera of {', '.join(otherNames)}, but the "
+      f"viewer being recorded is {recordedName}. Exported as is, "
+      f"{recordedName} would not move.\n\n"
+      f"Animate the camera of {recordedName} instead?\n\n"
+      "Snapshots keep the camera positions they were captured with. If "
+      f"they were captured in another view, recapture them in {recordedName}.")
+    result = qt.QMessageBox.question(
+      slicer.util.mainWindow(),
+      "Animated camera",
+      msg,
+      qt.QMessageBox.Yes | qt.QMessageBox.No | qt.QMessageBox.Cancel,
+      qt.QMessageBox.Yes)
+    if result == qt.QMessageBox.Cancel:
+      return False
+    if result != qt.QMessageBox.Yes:
+      return True
+
+    # Close open editors of these actions first: closing saves the
+    # editor's copy of the action, which would otherwise undo the switch.
+    for action in mismatched:
+      dialog = AnimatorActionsGUI._openEditors.get(action['id'])
+      if dialog is not None:
+        dialog.close()
+    script = self.logic.getScript(animationNode)
+    for action in mismatched:
+      stored = (script.get('actions') or {}).get(action['id'])
+      if stored is not None:
+        stored['animatedCameraID'] = recordedCameraID
+    self.logic.setScript(animationNode, script)
+    logging.info("Animator: animation now drives camera %s of %s",
+                 recordedCameraID, recordedName)
+    self.onSelect()
+    return True
+
   def onExport(self):
     if self.viewerSizeController is None:
       slicer.util.errorDisplay(
@@ -1354,6 +1476,9 @@ class AnimatorWidget(ScriptedLoadableModuleWidget):
         slicer.util.selectModule('ScreenCapture')
       except Exception:
         pass
+      return
+
+    if not self._confirmAnimatedCameras(threeDWidget):
       return
 
     # Hide the 3D controller bar so it doesn't appear in the recording, and
