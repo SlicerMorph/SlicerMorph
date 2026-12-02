@@ -9,6 +9,7 @@ Layout:
   [Capture | Replace selected | Delete selected]
 """
 import copy
+import logging
 import uuid
 
 import qt
@@ -290,16 +291,21 @@ class SnapshotTimelineWidget(qt.QWidget):
 
     Args:
       action: the action dict (mutated in place; caller persists via setAction)
-      threeDView: the active threeDView (used for thumbnails and live preview)
+      threeDView: the 3D view to capture snapshots from, or a callable that
+        returns it (asked at each capture, so it can follow the viewer
+        chosen in the Animator)
       onChanged: callback invoked after every mutating edit; it receives no args
+      onCameraChanged: callback invoked with the new camera node ID when a
+        capture switches the action to the captured view's camera
     """
 
     def __init__(self, action, threeDView, onChanged=lambda: None,
                  masterDuration=None, onMasterDurationChanged=None,
-                 parent=None):
+                 onCameraChanged=None, parent=None):
         super().__init__(parent)
         self._action = action
         self._threeDView = threeDView
+        self._onCameraChanged = onCameraChanged
         self._onChanged = onChanged
         self._masterDuration = float(masterDuration) if masterDuration else None
         self._onMasterDurationChanged = onMasterDurationChanged
@@ -811,6 +817,30 @@ class SnapshotTimelineWidget(qt.QWidget):
             return last_t + max(0.5, (self._masterDuration - last_t) / 2.0)
         return last_t + 1.0
 
+    def _prepareCaptureView(self):
+        """Return the 3D view to capture from, and point the action at its
+        camera.
+
+        The camera state and the thumbnail must come from the same view,
+        and playback must drive the camera of the view being recorded.
+        If the action was bound to another view's camera (e.g. it was
+        created before the user chose a different viewer), switch it.
+        """
+        view = self._threeDView
+        if view is not None and not isinstance(view, qt.QWidget):
+            view = view()
+        cameraNode = view.cameraNode() if view is not None else None
+        if cameraNode is not None:
+            cameraID = cameraNode.GetID()
+            if self._action.get('animatedCameraID') != cameraID:
+                logging.info(
+                    "Animator: snapshot timeline now drives camera %s "
+                    "(was %s)", cameraID, self._action.get('animatedCameraID'))
+                self._action['animatedCameraID'] = cameraID
+                if self._onCameraChanged is not None:
+                    self._onCameraChanged(cameraID)
+        return view
+
     def _onCapture(self):
         # Make sure an animated cropping ROI exists *before* we snapshot,
         # so the very first keyframe records a real roiState. Without this,
@@ -818,6 +848,7 @@ class SnapshotTimelineWidget(qt.QWidget):
         # animatedROIID stays None and every captured kf gets roiState=None
         # — then a later kf with a real ROI has nothing to interpolate from.
         ensure_animated_roi(self._action)
+        view = self._prepareCaptureView()
         kfs = self._keyframes()
         if not kfs:
             new_time = 0.0
@@ -843,7 +874,7 @@ class SnapshotTimelineWidget(qt.QWidget):
             label=new_label,
             animated_roi_id=self._action.get('animatedROIID'),
         )
-        new_kf['thumbnailPath'] = capture_thumbnail(self._threeDView, new_kf['id'])
+        new_kf['thumbnailPath'] = capture_thumbnail(view, new_kf['id'])
         kfs.append(new_kf)
         self._refreshTimeline(selectId=new_kf['id'])
 
@@ -854,6 +885,7 @@ class SnapshotTimelineWidget(qt.QWidget):
         # Same rationale as _onCapture: guarantee an ROI exists so the
         # replacement records a real roiState.
         ensure_animated_roi(self._action)
+        view = self._prepareCaptureView()
         # Capture fresh state but keep same id and time/label/segmentMode.
         replacement = capture_current_scene(
             animated_camera_id=self._action.get('animatedCameraID'),
@@ -872,7 +904,7 @@ class SnapshotTimelineWidget(qt.QWidget):
         kf['cameraState'] = replacement['cameraState']
         kf['volumePropertyID'] = replacement['volumePropertyID']
         kf['roiState'] = replacement.get('roiState')
-        kf['thumbnailPath'] = capture_thumbnail(self._threeDView, kf['id'])
+        kf['thumbnailPath'] = capture_thumbnail(view, kf['id'])
         self._refreshTimeline(selectId=kf['id'])
 
     def _onDelete(self):
